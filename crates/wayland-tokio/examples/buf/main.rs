@@ -1,9 +1,13 @@
 use crate::protocols::wayland::{wl_display, wl_registry};
-use ecs_compositor_core::{Message, RawSliceExt, Value, message_header, new_id};
+use ecs_compositor_core::{Message, RawSliceExt, Value, message_header, new_id, object};
 use ecs_compositor_tokio::{
     buf::{
         AsyncRecv, IoCount,
-        recv::{self, Info, RecvBuf, RecvRef, io::RecvState},
+        recv::{
+            self, Info, RecvBuf, RecvRef,
+            io::RecvState,
+            recv_stream::{interface, prelude::*},
+        },
     },
     msg_io::cmsg_cursor::{self, CmsgCursor},
 };
@@ -16,7 +20,7 @@ use std::{
     io::{self, Write},
     marker::{PhantomData, PhantomPinned},
     mem,
-    num::{NonZero, NonZeroU32},
+    num::NonZero,
     os::{
         fd::{AsRawFd, RawFd},
         unix::net::{SocketAddr, UnixStream},
@@ -56,6 +60,8 @@ async fn inner() -> io::Result<()> {
         "initial state",
     );
 
+    let wl_display = object::<wl_display::wl_display>::from_id(1.try_into().unwrap());
+    let wl_registry = object::<wl_registry::wl_registry>::from_id(2.try_into().unwrap());
     loop {
         let (handle, io_err, parse_err) = future::poll_fn(|cx| state.recv(sock.as_mut(), buf, &mut callback, cx)).await;
         let Some(mut handle) = handle else {
@@ -112,36 +118,16 @@ async fn inner() -> io::Result<()> {
         {
             use {wl_display::event as wl_display, wl_registry::event as wl_registry};
 
-            let mut cursor = handle.cursor();
-            while let Some(mut buf) = cursor.read_msg(|hdr| {
-                Ok(match (hdr.object_id.id().get(), hdr.opcode) {
-                    (1, wl_display::delete_id::OP) => wl_display::delete_id::FDS,
-                    (1, wl_display::error::OP) => wl_display::error::FDS,
-                    (2, wl_registry::global::OP) => wl_registry::global::FDS,
-                    (2, wl_registry::global_remove::OP) => wl_registry::global_remove::FDS,
-                    _ => unreachable!(),
-                })
-            })? {
-                let hdr = buf.header();
-                match (hdr.object_id.id().get(), hdr.opcode) {
-                    (1, wl_display::error::OP) => {
-                        let msg: wl_display::error = buf.msg()?;
-                        println!("{msg}");
-                    }
-                    (1, wl_display::delete_id::OP) => {
-                        let msg: wl_display::delete_id = buf.msg()?;
-                        println!("{msg}");
-                    }
-                    (2, wl_registry::global::OP) => {
-                        let msg: wl_registry::global = buf.msg()?;
-                        println!("{msg}");
-                    }
-                    (2, wl_registry::global_remove::OP) => {
-                        let msg: wl_registry::global_remove = buf.msg()?;
-                        println!("{msg}");
-                    }
-                    _ => unreachable!(),
-                };
+            for res in handle.iter_messages((
+                interface::<(wl_display::error, wl_display::delete_id)>([wl_display]),
+                interface::<(wl_registry::global, wl_registry::global_remove)>([wl_registry]),
+            )) {
+                match res? {
+                    Interface2::I1(Opcode2::O1(msg)) => println!("{msg}"),
+                    Interface2::I1(Opcode2::O2(msg)) => println!("{msg}"),
+                    Interface2::I2(Opcode2::O1(msg)) => println!("{msg}"),
+                    Interface2::I2(Opcode2::O2(msg)) => println!("{msg}"),
+                }
             }
             println!()
         }
@@ -357,13 +343,11 @@ impl AsyncRecv for Sock {
 }
 
 #[derive(Debug)]
-struct Callback {
-    last_object: Option<NonZeroU32>,
-}
+struct Callback {}
 
 impl Callback {
     fn new() -> Self {
-        Self { last_object: None }
+        Self {}
     }
 }
 
@@ -374,23 +358,14 @@ impl recv::io::Callback for Callback {
 
     #[instrument]
     fn should_include(&mut self, hdr: message_header) -> bool {
-        trace!("should_include");
-        match self.last_object {
-            Some(id) => id == hdr.object_id.id(),
-            None => {
-                self.last_object = Some(hdr.object_id.id());
-                true
-            }
-        }
+        true
     }
 
     fn slot_count(&mut self, count: usize) -> usize {
         count
     }
 
-    fn finish(&mut self) {
-        self.last_object = None;
-    }
+    fn finish(&mut self) {}
 }
 
 #[allow(dead_code)]

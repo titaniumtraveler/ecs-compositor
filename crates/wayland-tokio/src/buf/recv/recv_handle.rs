@@ -1,4 +1,7 @@
-use crate::buf::recv::{Info, Pos, RecvRef, WrappingUsize};
+use crate::buf::recv::{
+    Info, Pos, RecvRef, WrappingUsize,
+    recv_stream::{ReceiveStream, SelectList, receive_stream},
+};
 use ecs_compositor_core::{Message, RawSliceExt, Value, message_header};
 use phasesync::{CarryingAdd, FreeReturn};
 use std::{
@@ -73,8 +76,8 @@ impl AddAssign<Len> for Offset {
 
 #[derive(Debug, Clone, Copy)]
 pub struct Buf {
-    data: *mut [u8],
-    ctrl: *mut [RawFd],
+    pub(crate) data: *mut [u8],
+    pub(crate) ctrl: *mut [RawFd],
 }
 
 impl RecvHandle {
@@ -155,6 +158,13 @@ impl RecvHandle {
     pub fn cursor(&mut self) -> Cursor<'_> {
         Cursor { offset: Offset { data: self.span.data, ctrl: self.span.ctrl }, handle: self }
     }
+    pub fn cursor_owned(self) -> CursorOwned {
+        CursorOwned { offset: Offset { data: self.span.data, ctrl: self.span.ctrl }, handle: self }
+    }
+
+    pub fn iter_messages<'a, S: SelectList<'a>>(&'a mut self, select: S) -> ReceiveStream<'a, S> {
+        receive_stream(self, select)
+    }
 }
 
 pub struct Cursor<'handle> {
@@ -191,6 +201,40 @@ impl<'handle> Cursor<'handle> {
     }
 }
 
+pub struct CursorOwned {
+    handle: RecvHandle,
+    offset: Offset,
+}
+
+impl CursorOwned {
+    fn msg(
+        &mut self,
+        ctrl_len: impl FnOnce(message_header) -> ecs_compositor_core::primitives::Result<usize>,
+        advance: bool,
+    ) -> ecs_compositor_core::primitives::Result<Option<MsgBuf<'_>>> {
+        let Self { handle, offset } = self;
+        let Some((header, buf)) = handle.read_msg(offset, ctrl_len, advance)? else {
+            return Ok(None);
+        };
+
+        Ok(Some(MsgBuf { header, buf, _marker: PhantomData }))
+    }
+
+    pub fn peek_msg(
+        &mut self,
+        ctrl_len: impl FnOnce(message_header) -> ecs_compositor_core::primitives::Result<usize>,
+    ) -> ecs_compositor_core::primitives::Result<Option<MsgBuf<'_>>> {
+        self.msg(ctrl_len, false)
+    }
+
+    pub fn read_msg(
+        &mut self,
+        ctrl_len: impl FnOnce(message_header) -> ecs_compositor_core::primitives::Result<usize>,
+    ) -> ecs_compositor_core::primitives::Result<Option<MsgBuf<'_>>> {
+        self.msg(ctrl_len, true)
+    }
+}
+
 pub struct MsgBuf<'handle> {
     header: message_header,
     buf: Buf,
@@ -198,8 +242,11 @@ pub struct MsgBuf<'handle> {
 }
 
 impl MsgBuf<'_> {
-    pub fn header(&self) -> message_header {
+    pub fn hdr(&self) -> message_header {
         self.header
+    }
+    pub fn buf(&self) -> Buf {
+        self.buf
     }
     pub fn msg<'a, M: Message<'a>>(&mut self) -> ecs_compositor_core::primitives::Result<M> {
         unsafe {

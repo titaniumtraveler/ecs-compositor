@@ -12,6 +12,7 @@ homepage = "https://github.com/titaniumtraveler/ecs-compositor"
 repository = "https://github.com/titaniumtraveler/ecs-compositor"
 
 [workspace.dependencies]
+bitflags = "2.10.0"
 ecs-compositor-core = { path = "./crates/core" }
 ecs-compositor-codegen = { path = "./crates/codegen" }
 ecs-compositor-tokio = { path = "./crates/wayland-tokio" }

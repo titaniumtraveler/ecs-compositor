@@ -26,6 +26,7 @@ type ChunkInfo = phasesync::chunk_iter::ChunkInfo<SLOT_CHUNK_MAX>;
 
 pub mod io;
 pub mod recv_handle;
+pub mod recv_stream;
 
 pub struct RecvBuf {
     slot_buf: Phasesync,

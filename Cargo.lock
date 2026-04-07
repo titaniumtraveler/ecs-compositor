@@ -612,6 +612,9 @@ dependencies = [
 name = "ecs-helpers"
 version = "0.1.0"
 dependencies = [
+ "bitflags",
+ "ecs-compositor-codegen",
+ "ecs-compositor-core",
  "nu-ansi-term",
  "tracing",
  "tracing-subscriber",

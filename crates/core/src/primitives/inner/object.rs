@@ -12,12 +12,33 @@ use std::{marker::PhantomData, num::NonZero, os::unix::prelude::RawFd};
 /// Note that the Rust impl uses [`Option<Object<Object>>`] instead.
 /// (And makes sure to provide a niche using [`NonZero<u32>`] to make sure that doesn't have any
 /// runtime impact)
-#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct object<I: Interface = ()> {
+#[derive(Debug)]
+pub struct object<I = ()> {
     pub id: NonZero<u32>,
     pub _marker: PhantomData<I>,
 }
 
+impl<I: Interface> PartialEq for object<I> {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
+}
+impl<I: Interface> Eq for object<I> {}
+impl<I: Interface> PartialOrd for object<I> {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        self.id.partial_cmp(&other.id)
+    }
+}
+impl<I: Interface + Ord> Ord for object<I> {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.id().cmp(&other.id)
+    }
+}
+impl<I: Interface + std::hash::Hash> std::hash::Hash for object<I> {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.id.hash(state);
+    }
+}
 impl<I: Interface> Copy for object<I> {}
 impl<I: Interface> Clone for object<I> {
     fn clone(&self) -> Self {
@@ -56,8 +77,7 @@ impl<I: Interface> Value<'_> for object<I> {
     }
 
     unsafe fn read(data: &mut *const [u8], _: &mut *const [RawFd]) -> Result<Self> {
-        let id = unsafe { read_id(data)? }
-            .ok_or(error::invalid_method.msg("null object not allowed here"))?;
+        let id = unsafe { read_id(data)? }.ok_or(error::invalid_method.msg("null object not allowed here"))?;
 
         Ok(Self { id, _marker: PhantomData })
     }
@@ -95,12 +115,33 @@ impl<I: Interface> Value<'_> for Option<object<I>> {
 /// The 32-bit object ID. Generally, the interface used for the new object is inferred from the
 /// xml, but in the case where it's not specified, a new_id is preceded by a string specifying the
 /// interface name, and a uint specifying the version.
-#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct new_id<I: Interface = ()> {
+#[derive(Debug)]
+pub struct new_id<I = ()> {
     pub id: NonZero<u32>,
     pub _marker: PhantomData<I>,
 }
 
+impl<I: Interface> PartialEq for new_id<I> {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
+}
+impl<I: Interface> Eq for new_id<I> {}
+impl<I: Interface> PartialOrd for new_id<I> {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        self.id.partial_cmp(&other.id)
+    }
+}
+impl<I: Interface + Ord> Ord for new_id<I> {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.id().cmp(&other.id)
+    }
+}
+impl<I: Interface + std::hash::Hash> std::hash::Hash for new_id<I> {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.id.hash(state);
+    }
+}
 impl<I: Interface> Copy for new_id<I> {}
 impl<I: Interface> Clone for new_id<I> {
     fn clone(&self) -> Self {
@@ -136,10 +177,7 @@ impl<I: Interface> Value<'_> for new_id<I> {
 
     unsafe fn read(data: &mut *const [u8], _: &mut *const [RawFd]) -> Result<Self> {
         Ok(new_id {
-            id: unsafe {
-                read_id(data)?
-                    .ok_or(error::implementation.msg("id with value 0 is not allowed here"))?
-            },
+            id: unsafe { read_id(data)?.ok_or(error::implementation.msg("id with value 0 is not allowed here"))? },
             _marker: PhantomData,
         })
     }
@@ -164,11 +202,7 @@ impl<'data> Value<'data> for new_id_dyn<'data> {
 
     unsafe fn read(data: &mut *const [u8], fds: &mut *const [RawFd]) -> Result<Self> {
         unsafe {
-            Ok(Self {
-                name: string::read(data, fds)?,
-                version: uint::read(data, fds)?,
-                id: new_id::read(data, fds)?,
-            })
+            Ok(Self { name: string::read(data, fds)?, version: uint::read(data, fds)?, id: new_id::read(data, fds)? })
         }
     }
 

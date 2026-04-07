@@ -8,9 +8,14 @@ homepage.workspace = true
 repository.workspace = true
 
 [dependencies]
+bitflags.workspace = true
+ecs-compositor-core.workspace = true
 nu-ansi-term = "0.50.3"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+
+[build-dependencies]
+ecs-compositor-codegen.workspace = true
 
 [lints]
 workspace = true

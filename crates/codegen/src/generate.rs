@@ -229,7 +229,7 @@ fn generate_message(message: &Message, interface: &Interface, iface_name: &syn::
         let fields_write_len = args.iter().map(|arg| {
             let name = mod_name(&arg.name);
             quote! {
-                + self.#name.len()
+                + Value::len(&self.#name)
             }
         });
 
