@@ -58,11 +58,11 @@ impl Wayland {
 
 #[derive(Debug, Default, Clone)]
 pub struct Context<'a> {
-    in_buf: PathBuf,
-    out_buf: PathBuf,
+    pub in_buf: PathBuf,
+    pub out_buf: PathBuf,
 
-    in_dir: Vec<&'a Path>,
-    out_dir: Vec<&'a Path>,
+    pub in_dir: Vec<&'a Path>,
+    pub out_dir: Vec<&'a Path>,
 }
 
 #[derive(Debug)]

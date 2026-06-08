@@ -1,7 +1,9 @@
 use std::ptr::{NonNull, slice_from_raw_parts, slice_from_raw_parts_mut};
 
 pub trait RawSliceExt: Sized {
+    type T;
     type Thin;
+    type Array<const LEN: usize>;
 
     /// helper function exclusively to be able to reuse `split_at()`
     fn len(&self) -> usize;
@@ -37,6 +39,8 @@ pub trait RawSliceExt: Sized {
     /// So running this with `self.len() < len` is undefined behavior!
     unsafe fn split_at_unchecked(&mut self, len: usize) -> Self;
 
+    fn split_arr<const LEN: usize>(&mut self) -> Option<Self::Array<LEN>>;
+
     /// # Safety
     ///
     /// Should actually be always safe. Basically just discards metadata
@@ -54,7 +58,9 @@ pub trait RawSliceExt: Sized {
 }
 
 impl<T> RawSliceExt for *const [T] {
+    type T = T;
     type Thin = *const T;
+    type Array<const LEN: usize> = *const [T; LEN];
 
     fn len(&self) -> usize {
         <*const [T]>::len(*self)
@@ -85,10 +91,21 @@ impl<T> RawSliceExt for *const [T] {
     unsafe fn from_range(start: Self::Thin, end: Self::Thin) -> Self {
         unsafe { slice_from_raw_parts(start, end.offset_from_unsigned(start)) }
     }
+
+    fn split_arr<const LEN: usize>(&mut self) -> Option<Self::Array<LEN>> {
+        unsafe {
+            let slice = self.split_at(LEN)?;
+            debug_assert_eq!(slice.len(), LEN);
+
+            Some(self.start().cast())
+        }
+    }
 }
 
 impl<T> RawSliceExt for *mut [T] {
+    type T = T;
     type Thin = *mut T;
+    type Array<const LEN: usize> = *mut [T; LEN];
 
     fn len(&self) -> usize {
         <*mut [T]>::len(*self)
@@ -119,10 +136,21 @@ impl<T> RawSliceExt for *mut [T] {
     unsafe fn from_range(start: Self::Thin, end: Self::Thin) -> Self {
         unsafe { slice_from_raw_parts_mut(start, end.offset_from_unsigned(start)) }
     }
+
+    fn split_arr<const LEN: usize>(&mut self) -> Option<Self::Array<LEN>> {
+        unsafe {
+            let slice = self.split_at(LEN)?;
+            debug_assert_eq!(slice.len(), LEN);
+
+            Some(self.start().cast())
+        }
+    }
 }
 
 impl<T> RawSliceExt for NonNull<[T]> {
+    type T = T;
     type Thin = NonNull<T>;
+    type Array<const LEN: usize> = NonNull<[T; LEN]>;
 
     fn len(&self) -> usize {
         <NonNull<[T]>>::len(*self)
@@ -166,6 +194,15 @@ impl<T> RawSliceExt for NonNull<[T]> {
                 // SAFETY: caller has to guarantie this
                 end.offset_from_unsigned(start),
             ))
+        }
+    }
+
+    fn split_arr<const LEN: usize>(&mut self) -> Option<Self::Array<LEN>> {
+        unsafe {
+            let slice = self.split_at(LEN)?;
+            debug_assert_eq!(slice.len(), LEN);
+
+            Some(self.start().cast())
         }
     }
 }

@@ -8,7 +8,7 @@ use syn::{
 };
 use wayland_scanner_lib::protocol::{Arg, Entry, Enum, Interface, Message, Protocol, Type};
 
-mod flat_map_fn;
+pub(crate) mod flat_map_fn;
 
 pub fn generate_protocol(protocol: &Protocol) -> TokenStream {
     let Protocol { name, description, interfaces, .. } = protocol;
@@ -201,7 +201,78 @@ fn generate_message(message: &Message, interface: &Interface, iface_name: &syn::
     };
 
     let item = {
-        let docs = Docs::Local.description(description);
+        let docs: TokenStream = {
+            let this = Docs::Local;
+            {
+                let iter = description
+                    .as_ref()
+                    .map(|(a, b)| [a.as_str(), b.as_str()])
+                    .into_iter()
+                    .flatten();
+                iter.filter(|str| !str.is_empty())
+                    .map(|desc| {
+                        desc.lines().map({
+                            let mut buf = String::new();
+                            move |str| {
+                                buf.clear();
+                                buf.reserve(str.len() + 1);
+
+                                buf += " ";
+
+                                const PATTERN: &[char] = &['[', ']'];
+                                for next in str.split_inclusive(PATTERN) {
+                                    let mut segment = next.chars();
+                                    match segment.next_back() {
+                                        Some(char) => {
+                                            if PATTERN.contains(&char) {
+                                                buf += segment.as_str();
+                                                buf += "\\";
+                                                buf.write_char(char).unwrap();
+                                            } else {
+                                                buf += next;
+                                            }
+                                        }
+                                        None => todo!(),
+                                    }
+                                }
+
+                                {
+                                    let msg = &buf;
+                                    match this {
+                                        Docs::Global => {
+                                            quote! { #![doc = #msg] }
+                                        }
+                                        Docs::Local => {
+                                            quote! { #[doc = #msg] }
+                                        }
+                                    }
+                                }
+                            }
+                        })
+                    })
+                    .iter_flat_map(
+                        |iter| iter.next(),
+                        move |iter, acc| match acc {
+                            None => {
+                                *acc = Some(iter.next()?);
+                                Some({
+                                    let msg = "";
+                                    match this {
+                                        Docs::Global => {
+                                            quote! { #![doc = #msg] }
+                                        }
+                                        Docs::Local => {
+                                            quote! { #[doc = #msg] }
+                                        }
+                                    }
+                                })
+                            }
+                            Some(iter) => iter.next(),
+                        },
+                    )
+                    .collect()
+            }
+        };
         let fields = args.iter().map(|arg| GenArg::new(interface, arg).gen_field());
 
         quote! {
@@ -598,7 +669,7 @@ fn impl_bitfield(enum_: &Enum) -> TokenStream {
 }
 
 #[derive(Clone, Copy)]
-enum Docs {
+pub enum Docs {
     Global,
     Local,
 }

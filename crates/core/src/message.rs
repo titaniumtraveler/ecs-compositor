@@ -25,10 +25,7 @@ impl Value<'_> for message_header {
         Self::DATA_LEN as u32
     }
 
-    unsafe fn read(
-        data: &mut *const [u8],
-        fds: &mut *const [RawFd],
-    ) -> crate::primitives::Result<Self> {
+    unsafe fn read(data: &mut *const [u8], fds: &mut *const [RawFd]) -> crate::primitives::Result<Self> {
         unsafe {
             let object_id = object::read(data, fds)?;
             let i = uint::read(data, fds)?.0;
@@ -40,11 +37,7 @@ impl Value<'_> for message_header {
         }
     }
 
-    unsafe fn write(
-        &self,
-        data: &mut *mut [u8],
-        fds: &mut *mut [RawFd],
-    ) -> crate::primitives::Result<()> {
+    unsafe fn write(&self, data: &mut *mut [u8], fds: &mut *mut [RawFd]) -> crate::primitives::Result<()> {
         unsafe {
             self.object_id.write(data, fds)?;
             uint((self.datalen as u32) << 16 | self.opcode as u32).write(data, fds)?;

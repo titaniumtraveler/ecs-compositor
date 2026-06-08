@@ -1,3 +1,7 @@
+pub mod new {
+    include!(concat!(env!("OUT_DIR"), "/wayland-protocols.rs"));
+}
+
 mod interfaces {
     pub use super::{
         wayland::*,

@@ -1,13 +1,18 @@
-use crate::buf::{macros::gen_bitfield, span::Span};
+use crate::buf::{
+    macros::gen_bitfield,
+    recv::positions::{Borrowed, Field, FieldStorage, FieldValue, Ringbuf, Shared},
+    span::Span,
+};
 use bitfield::{bitfield, bitfield_fields};
 use ecs_compositor_core::message_header;
 use phasesync::WrappingU6;
 use std::{
+    cell::UnsafeCell,
     fmt::Debug,
     num::NonZero,
     os::fd::RawFd,
     ptr::slice_from_raw_parts_mut,
-    sync::atomic::{AtomicU64, Ordering::Relaxed},
+    sync::{Mutex, atomic::AtomicU64},
 };
 
 pub use self::{
@@ -22,19 +27,110 @@ type Phasesync = phasesync::Phasesync<SLOT_CHUNK_MAX, SLOT_CHUNK_LEN>;
 type Pos = phasesync::Pos<SLOT_CHUNK_MAX>;
 type WrappingUsize = phasesync::WrappingUsize<SLOT_CHUNK_MAX>;
 
-type ChunkInfo = phasesync::chunk_iter::ChunkInfo<SLOT_CHUNK_MAX>;
-
 pub mod io;
+pub mod positions;
 pub mod recv_handle;
 pub mod recv_stream;
 
 pub struct RecvBuf {
-    slot_buf: Phasesync,
-    data_buf: [u32; (1 << Info::FIELDS.data.len as usize) / size_of::<u32>()],
-    ctrl_buf: [RawFd; 1 << Info::FIELDS.ctrl.len as usize],
-
-    atomic_state: AtomicState,
+    pub slot_buf: Phasesync,
+    pub data: UnsafeCell<[u32; (1 << Info::FIELDS.data.len) / size_of::<u32>()]>,
+    pub ctrl: UnsafeCell<[RawFd; 1 << Info::FIELDS.ctrl.len]>,
+    pub shared: SharedState,
+    pub unshared: Mutex<RecvState>,
 }
+
+impl Debug for RecvBuf {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RecvBuf")
+            // .field("slot_buf", &self.slot_buf)
+            .field("data", &self.data)
+            .field("ctrl", &self.ctrl)
+            // .field("shared", &self.shared)
+            // .field("unshared", &self.unshared)
+            .finish()
+    }
+}
+
+type RecvRef<'a> = &'a RecvBuf;
+
+impl Ringbuf for RecvBuf {
+    type Phasesync = Phasesync;
+    type Pos = Pos;
+    type WrappingUsize = WrappingUsize;
+
+    fn phasesync(&self) -> &Phasesync {
+        &self.slot_buf
+    }
+}
+
+pub struct SharedState {
+    pub wait: Borrowed<RecvBuf, Wait, AtomicU64>,
+    pub free: Shared<RecvBuf, Free, AtomicU64>,
+}
+
+#[derive(Debug)]
+pub struct Wait;
+
+#[derive(Debug)]
+pub struct Free;
+
+impl<Buf: Ringbuf<Phasesync = Phasesync, Pos = Pos>, Storage: FieldStorage<Value = u64>> FieldValue<Buf, Storage>
+    for Info
+{
+    fn from_storage(val: <Storage as FieldStorage>::Value) -> Self {
+        Info(val)
+    }
+
+    fn to_storage(self) -> <Storage as FieldStorage>::Value {
+        self.0
+    }
+
+    fn get_pos(self) -> Buf::Pos {
+        self.slot_pos()
+    }
+
+    fn set_pos(mut self, pos: Buf::Pos) -> Self {
+        self.set_slot_pos(pos);
+        self
+    }
+
+    fn get_all_slots_dead(self) -> bool {
+        self.all_slots_dead()
+    }
+
+    fn set_all_slots_dead(mut self, all_slots_dead: bool) -> Self {
+        Info::set_all_slots_dead(&mut self, all_slots_dead);
+        self
+    }
+}
+
+impl Field<RecvBuf> for Wait {
+    type Storage = AtomicU64;
+    type Value = Info;
+    type Next = Free;
+
+    fn get_ref(buf: &RecvBuf) -> &AtomicU64 {
+        &buf.shared.wait.value
+    }
+}
+impl Field<RecvBuf> for Free {
+    type Storage = AtomicU64;
+    type Value = Info;
+    type Next = Wait;
+
+    fn get_ref(buf: &RecvBuf) -> &AtomicU64 {
+        &buf.shared.free.value
+    }
+}
+
+// pub struct RecvBuf {
+//     slot_buf: Phasesync,
+//     data_buf: [u32; (1 << Info::FIELDS.data.len as usize) / size_of::<u32>()],
+//     ctrl_buf: [RawFd; 1 << Info::FIELDS.ctrl.len as usize],
+//
+//     atomic_state: AtomicState,
+// }
 
 impl Default for RecvBuf {
     fn default() -> Self {
@@ -46,76 +142,114 @@ impl RecvBuf {
     pub fn new() -> Self {
         Self {
             slot_buf: Phasesync::new(),
-            data_buf: [0; _],
-            ctrl_buf: [0; _],
-            atomic_state: AtomicState {
-                free: AtomicInfo::new(Info(0).0),
-                wait: AtomicInfo::new(Info(0).with_all_slots_dead(true).0),
+            data: UnsafeCell::new([0; _]),
+            ctrl: UnsafeCell::new([0; _]),
+            shared: SharedState {
+                free: Shared::new(AtomicU64::new(Info(0).0)),
+                wait: Borrowed::new(AtomicU64::new(Info(0).with_all_slots_dead(true).0)),
             },
+            unshared: Mutex::new(RecvState::new()),
         }
     }
 }
 
-/// # Invariant
-/// It guaranteed that `*mut RecvBuf` is always valid.
-#[derive(Debug, Clone, Copy)]
-pub struct RecvRef(*mut RecvBuf);
-
-pub struct AtomicState {
-    pub free: AtomicInfo,
-    pub wait: AtomicInfo,
-}
-
-impl Debug for AtomicState {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("AtomicState")
-            .field("free", &Info(self.free.load(Relaxed)))
-            .field("wait", &Info(self.wait.load(Relaxed)))
-            .finish()
-    }
-}
+// impl Default for RecvBuf {
+//     fn default() -> Self {
+//         Self::new()
+//     }
+// }
+//
+// impl RecvBuf {
+//     pub fn new() -> Self {
+//         Self {
+//             slot_buf: Phasesync::new(),
+//             data_buf: [0; _],
+//             ctrl_buf: [0; _],
+//             atomic_state: AtomicState {
+//                 free: AtomicInfo::new(Info(0).0),
+//                 wait: AtomicInfo::new(Info(0).with_all_slots_dead(true).0),
+//             },
+//         }
+//     }
+// }
+//
+// /// # Invariant
+// /// It guaranteed that `*mut RecvBuf` is always valid.
+// #[derive(Debug, Clone, Copy)]
+// pub struct RecvRef(*mut RecvBuf);
+//
+// pub struct AtomicState {
+//     pub free: AtomicInfo,
+//     pub wait: AtomicInfo,
+// }
+//
+// impl Debug for AtomicState {
+//     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+//         f.debug_struct("AtomicState")
+//             .field("free", &Info(self.free.load(Relaxed)))
+//             .field("wait", &Info(self.wait.load(Relaxed)))
+//             .finish()
+//     }
+// }
 
 fn buf_slice<T>(buf: *mut T, offset: usize, len: usize) -> *mut [T] {
     unsafe { slice_from_raw_parts_mut(buf.add(offset), len) }
 }
 
-impl RecvRef {
-    /// # Safety
-    /// Caller has to guarantee that the [`RecvBuf`] is valid and all derived [`RecvHandle`] are
-    /// dropped **before** its resources are released!
-    ///
-    /// Read as: All [`RecvHandle`]s contain a reference to [`RecvBuf`], so dropping it before the
-    /// handles is instant undefined behavior!
-    pub unsafe fn new(buf: *mut RecvBuf) -> Self {
-        Self(buf)
-    }
-
-    pub fn atomic_state<'a>(self) -> &'a AtomicState {
-        unsafe { &(*self.0).atomic_state }
-    }
-
-    fn slot_buf<'a>(self) -> &'a Phasesync {
-        unsafe { &(*self.0).slot_buf }
-    }
-
-    fn data(self) -> *mut u8 {
-        unsafe { &raw mut (*self.0).data_buf as _ }
+impl RecvBuf {
+    fn data(&self) -> *mut u8 {
+        self.ctrl.get().cast()
     }
 
     fn data_slice(&self, data: usize, data_len: usize) -> *mut [u8] {
         buf_slice(self.data(), data, data_len)
     }
 
-    fn ctrl(self) -> *mut RawFd {
-        unsafe { &raw mut (*self.0).ctrl_buf as _ }
+    fn ctrl(&self) -> *mut RawFd {
+        self.data.get().cast()
     }
 
     fn ctrl_slice(&self, ctrl: usize, ctrl_len: usize) -> *mut [i32] {
         buf_slice(self.ctrl(), ctrl, ctrl_len)
     }
 }
-
-type AtomicInfo = AtomicU64;
+// impl RecvRef {
+//     /// # Safety
+//     /// Caller has to guarantee that the [`RecvBuf`] is valid and all derived [`RecvHandle`] are
+//     /// dropped **before** its resources are released!
+//     ///
+//     /// Read as: All [`RecvHandle`]s contain a reference to [`RecvBuf`], so dropping it before the
+//     /// handles is instant undefined behavior!
+//     pub unsafe fn new(buf: *mut RecvBuf) -> Self {
+//         Self(buf)
+//     }
+//
+//     pub fn atomic_state<'a>(self) -> &'a AtomicState {
+//         unsafe { &(*self.0).atomic_state }
+//     }
+//
+//     fn slot_buf<'a>(self) -> &'a Phasesync {
+//         unsafe { &(*self.0).slot_buf }
+//     }
+//
+//     fn data(self) -> *mut u8 {
+//         unsafe { &raw mut (*self.0).data_buf as _ }
+//     }
+//
+//     fn data_slice(&self, data: usize, data_len: usize) -> *mut [u8] {
+//         buf_slice(self.data(), data, data_len)
+//     }
+//
+//     fn ctrl(self) -> *mut RawFd {
+//         unsafe { &raw mut (*self.0).ctrl_buf as _ }
+//     }
+//
+//     fn ctrl_slice(&self, ctrl: usize, ctrl_len: usize) -> *mut [i32] {
+//         buf_slice(self.ctrl(), ctrl, ctrl_len)
+//     }
+// }
+//
+// type AtomicInfo = AtomicU64;
 
 bitfield! {
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -173,7 +307,7 @@ impl Info {
         pub u8, all_slots_dead, set_all_slots_dead: Info::FIELDS.ctrl.msb as usize + 1;
     }
 
-    fn with_all_slots_dead(&mut self, value: bool) -> &mut Self {
+    pub fn with_all_slots_dead(&mut self, value: bool) -> &mut Self {
         self.set_all_slots_dead(value);
         self
     }
@@ -207,16 +341,16 @@ impl Spans {
     }
 }
 
-#[test]
-fn list_consts() {
-    println!("{:#?}", Info::FIELDS);
-    println!("{:#X}", size_of::<usize>());
-    println!("{:#X}", size_of::<RecvBuf>());
-
-    println!(
-        "page count: {0:}, {0:#x}",
-        size_of::<RecvBuf>().div_ceil(0x1000)
-    );
-
-    println!("fields: {:?}", Info::FIELDS);
-}
+// #[test]
+// fn list_consts() {
+//     println!("{:#?}", Info::FIELDS);
+//     println!("{:#X}", size_of::<usize>());
+//     println!("{:#X}", size_of::<RecvBuf>());
+//
+//     println!(
+//         "page count: {0:}, {0:#x}",
+//         size_of::<RecvBuf>().div_ceil(0x1000)
+//     );
+//
+//     println!("fields: {:?}", Info::FIELDS);
+// }

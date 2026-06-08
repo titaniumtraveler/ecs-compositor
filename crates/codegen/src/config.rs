@@ -143,11 +143,7 @@ pub(crate) fn read_xml_to_protocol(path: &Path) -> syn::Result<Protocol> {
     })
 }
 
-pub(crate) fn write_tokens_to_file(
-    protocol: Protocol,
-    path: &Path,
-    formatted: bool,
-) -> syn::Result<()> {
+pub(crate) fn write_tokens_to_file(protocol: Protocol, path: &Path, formatted: bool) -> syn::Result<()> {
     let mut content = {
         let mut tokens = TokenStream::new();
         tokens.append_all(generate_protocol(&protocol));

@@ -13,3 +13,5 @@ mod message;
 pub mod primitives;
 mod raw_slice;
 pub mod wl_display;
+
+pub mod new;

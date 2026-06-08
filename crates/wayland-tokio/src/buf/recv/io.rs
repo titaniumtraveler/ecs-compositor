@@ -1,25 +1,31 @@
 use crate::buf::{
     AsyncRecv, IoCount,
-    recv::{BufSpan, CTRL_HOLD, ChunkInfo, DATA_HOLD, Info, Pos, RecvHandle, RecvRef, Spans, WrappingUsize},
+    recv::{
+        BufSpan, CTRL_HOLD, DATA_HOLD, Info, Pos, RecvHandle, RecvRef, Spans, Wait, WrappingUsize,
+        positions::{FieldKind, FieldStorage, Owned},
+        recv_handle::Buf,
+    },
     span,
 };
-use ecs_compositor_core::{Value, message_header};
+use ecs_compositor_core::{RawSliceExt, Value, message_header};
 use libc::iovec;
-use phasesync::helpers::try_while;
 use std::{
     io,
+    marker::PhantomData,
     num::NonZero,
     ops::Range,
     os::fd::RawFd,
     pin::Pin,
     ptr::{null_mut, slice_from_raw_parts_mut},
-    sync::atomic::Ordering::{Acquire, Release},
     task::{Context, Poll},
 };
 use tracing::{info, trace};
 
+use super::RecvBuf;
+
 #[derive(Debug)]
 pub struct RecvState {
+    pub wait: Owned<RecvBuf, Wait, ()>,
     pub recv: Info,
 
     pub socket_closed: bool,
@@ -41,6 +47,8 @@ impl RecvState {
     pub fn new() -> Self {
         Self {
             //
+            wait: Owned { value: (), _marker: PhantomData },
+
             recv: Info::new(),
             socket_closed: false,
 
@@ -52,15 +60,19 @@ impl RecvState {
         }
     }
 
-    pub fn recv(
+    pub fn recv<'buf>(
         &mut self,
         sock: Pin<&mut impl AsyncRecv>,
-        buf: RecvRef,
+        buf: &'buf RecvBuf,
         callback: &mut impl Callback,
         cx: &mut Context<'_>,
-    ) -> Poll<(Option<RecvHandle>, Option<io::Error>, Option<io::Error>)> {
-        let wait = buf.atomic_state().wait.load(Acquire);
-        let free = buf.atomic_state().free.load(Acquire);
+    ) -> Poll<(
+        Option<RecvHandle<'buf>>,
+        Option<io::Error>,
+        Option<io::Error>,
+    )> {
+        let wait = buf.shared.wait.load();
+        let free = buf.shared.free.load();
 
         let mut bufs = self.init_bufs(wait, free);
 
@@ -206,10 +218,21 @@ impl RecvState {
             let data_len = hdr.datalen as usize;
             let ctrl_len = callback.fd_count(hdr);
 
-            let Some(_) = bufs.read_slices(buf, data_len, ctrl_len, true) else {
-                trace!("waiting to message body");
-                return Ok(());
-            };
+            {
+                let Some((mut data, ctrl)) = bufs.read_slices(buf, data_len, ctrl_len, true) else {
+                    trace!("waiting on message body");
+                    return Ok(());
+                };
+
+                unsafe {
+                    data.split_at(message_header::DATA_LEN as _);
+                }
+
+                if !callback.should_include_post(hdr, Buf { data, ctrl }) {
+                    trace!("stopped by callback after reading");
+                    return Ok(());
+                }
+            }
 
             bufs.recv.data.consume(data_len);
             bufs.recv.ctrl.consume(ctrl_len);
@@ -249,42 +272,29 @@ impl RecvState {
             .with_data(bufs.recv.data.next.try_into().unwrap())
             .with_ctrl(bufs.recv.ctrl.next.try_into().unwrap());
 
-        let atomic_wait = &buf.atomic_state().wait;
-        let mut wait = wait;
-        loop {
-            let mut new_wait = Info(wait);
-            new_wait
+        if let Some(handle) = handle {
+            self.recv
+                .with_data(bufs.recv.data.next.try_into().unwrap())
+                .with_ctrl(bufs.recv.ctrl.next.try_into().unwrap());
+
+            let new_wait = *Info(wait)
                 .with_data(bufs.recv.data.free.try_into().unwrap())
                 .with_ctrl(bufs.recv.ctrl.free.try_into().unwrap())
                 .with_slot_pos(bufs.slots.start);
+            let mut wait = Info(wait);
 
-            if let Some(handle) = handle
-                && new_wait.all_slots_dead()
-            {
-                let slot = *handle.slot.start();
-                let chunk =
-                    buf.slot_buf()
-                        .load_chunk(ChunkInfo { chunk: slot.chunk, lower: slot.index, upper: slot.index });
-                try_while(chunk.chunk, chunk.val, |_| true, |val| val & !chunk.mask);
-                new_wait.set_all_slots_dead(false);
-            }
-
-            // trace!(?new_wait, old_wait = ?Info(wait), "buf.wait = new_wait");
-            info!(old_wait = ?Info(wait), wait = ?Info(wait), ?new_wait, "buf.wait = new_wait");
-            match atomic_wait.compare_exchange(wait, new_wait.0, Release, Acquire) {
-                Ok(_) => break,
-                Err(actual) => wait = actual,
-            }
+            let free = &buf.shared.free;
+            self.wait.advance(free, free, buf, &mut wait, handle.from, new_wait);
         }
     }
 
-    fn alloc_handle(
+    fn alloc_handle<'buf>(
         &mut self,
-        buf: RecvRef,
+        buf: &'buf RecvBuf,
         bufs: &mut Bufs,
         handle: BufSpan,
         callback: &mut impl Callback,
-    ) -> Option<RecvHandle> {
+    ) -> Option<RecvHandle<'buf>> {
         info!(?bufs.slots.start, ?bufs.slots.end, "RecvState::alloc_handle()");
         if handle.data_len == 0 && handle.ctrl_len == 0 {
             return None;
@@ -292,7 +302,7 @@ impl RecvState {
 
         let slot_count = callback.slot_count(handle.count.max(1));
         callback.finish();
-        let slot = {
+        let (from, upto) = {
             let Range { start, end } = &mut bufs.slots;
             let allocated_slots = *start + WrappingUsize::new(slot_count - 1);
             info!(?start, ?end, ?allocated_slots, slot_count, "slots");
@@ -310,7 +320,7 @@ impl RecvState {
             let old_start = *start;
             *start += WrappingUsize::new(slot_count);
 
-            old_start..=allocated_slots
+            (old_start, allocated_slots)
         };
 
         let free = {
@@ -318,10 +328,10 @@ impl RecvState {
             *Info::new()
                 .with_data((data + data_len) as u32)
                 .with_ctrl((ctrl + ctrl_len) as u16)
-                .with_slot_pos(*slot.end() + WrappingUsize::new(1))
+                .with_slot_pos(upto)
         };
 
-        Some(RecvHandle { slot, buf, span: handle, free })
+        Some(RecvHandle { from, buf, span: handle, free })
     }
 }
 
@@ -422,6 +432,9 @@ impl Bufs {
 pub trait Callback {
     fn fd_count(&mut self, hdr: message_header) -> usize;
     fn should_include(&mut self, hdr: message_header) -> bool;
+    fn should_include_post(&mut self, _hdr: message_header, _buf: Buf) -> bool {
+        true
+    }
     fn slot_count(&mut self, count: usize) -> usize;
     fn finish(&mut self) {}
 }

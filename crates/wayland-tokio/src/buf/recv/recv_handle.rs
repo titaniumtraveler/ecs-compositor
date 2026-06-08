@@ -1,30 +1,29 @@
 use crate::buf::recv::{
-    Info, Pos, RecvRef, WrappingUsize,
-    recv_stream::{ReceiveStream, SelectList, receive_stream},
+    Info, Pos, RecvBuf, SharedState,
+    positions::FieldKind,
+    recv_stream::{ReceiveStream, SelectList},
 };
 use ecs_compositor_core::{Message, RawSliceExt, Value, message_header};
-use phasesync::{CarryingAdd, FreeReturn};
 use std::{
     marker::PhantomData,
-    ops::{Add, AddAssign, RangeInclusive},
+    ops::{Add, AddAssign},
     os::fd::RawFd,
-    sync::atomic::Ordering::{Acquire, Relaxed, Release},
 };
 use tracing::{info, info_span};
 
 #[derive(Debug)]
-pub struct RecvHandle {
-    pub(crate) buf: RecvRef,
-    pub(crate) slot: RangeInclusive<Pos>,
+pub struct RecvHandle<'buf> {
+    pub(crate) buf: &'buf RecvBuf,
+    pub(crate) from: Pos,
     pub(crate) free: Info,
     pub(crate) span: BufSpan,
 }
 
-impl RecvHandle {
-    pub fn slot(&self) -> RangeInclusive<Pos> {
-        self.slot.clone()
-    }
-
+impl RecvHandle<'_> {
+    // pub fn slot(&self) -> RangeInclusive<Pos> {
+    //     self.slot.clone()
+    // }
+    //
     pub fn span(&self) -> BufSpan {
         self.span
     }
@@ -46,9 +45,9 @@ impl RecvHandle {
 use super::RecvState;
 
 #[derive(Debug, Clone, Copy)]
-struct Offset {
-    data: usize,
-    ctrl: usize,
+pub struct Offset {
+    pub data: usize,
+    pub ctrl: usize,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -80,7 +79,7 @@ pub struct Buf {
     pub(crate) ctrl: *mut [RawFd],
 }
 
-impl RecvHandle {
+impl<'buf> RecvHandle<'buf> {
     fn data_len(&self, offset: usize) -> usize {
         let BufSpan { data, data_len, .. } = self.span;
         data_len - (offset - data)
@@ -155,24 +154,34 @@ impl RecvHandle {
         Ok(Some((hdr, buf)))
     }
 
-    pub fn cursor(&mut self) -> Cursor<'_> {
+    pub fn cursor<'a>(&'a mut self) -> Cursor<'buf, 'a> {
         Cursor { offset: Offset { data: self.span.data, ctrl: self.span.ctrl }, handle: self }
     }
-    pub fn cursor_owned(self) -> CursorOwned {
+    pub fn cursor_owned(self) -> CursorOwned<'buf> {
         CursorOwned { offset: Offset { data: self.span.data, ctrl: self.span.ctrl }, handle: self }
     }
 
-    pub fn iter_messages<'a, S: SelectList<'a>>(&'a mut self, select: S) -> ReceiveStream<'a, S> {
-        receive_stream(self, select)
+    pub fn receive_stream<'inner, S: SelectList>(
+        &'inner mut self,
+        select: &'inner S,
+    ) -> ReceiveStream<'buf, 'inner, S> {
+        ReceiveStream { handle: self.cursor(), select }
+    }
+    pub fn receive_stream_with_offset<'inner, S: SelectList>(
+        &'inner mut self,
+        select: &'inner S,
+        offset: Offset,
+    ) -> ReceiveStream<'buf, 'inner, S> {
+        ReceiveStream { handle: Cursor { handle: self, offset }, select }
     }
 }
 
-pub struct Cursor<'handle> {
-    handle: &'handle mut RecvHandle,
-    offset: Offset,
+pub struct Cursor<'buf, 'handle> {
+    pub(crate) handle: &'handle mut RecvHandle<'buf>,
+    pub(crate) offset: Offset,
 }
 
-impl<'handle> Cursor<'handle> {
+impl<'buf, 'handle> Cursor<'buf, 'handle> {
     fn msg(
         &mut self,
         ctrl_len: impl FnOnce(message_header) -> ecs_compositor_core::primitives::Result<usize>,
@@ -201,12 +210,12 @@ impl<'handle> Cursor<'handle> {
     }
 }
 
-pub struct CursorOwned {
-    handle: RecvHandle,
+pub struct CursorOwned<'a> {
+    handle: RecvHandle<'a>,
     offset: Offset,
 }
 
-impl CursorOwned {
+impl<'a> CursorOwned<'a> {
     fn msg(
         &mut self,
         ctrl_len: impl FnOnce(message_header) -> ecs_compositor_core::primitives::Result<usize>,
@@ -235,10 +244,10 @@ impl CursorOwned {
     }
 }
 
-pub struct MsgBuf<'handle> {
+pub struct MsgBuf<'a> {
     header: message_header,
     buf: Buf,
-    _marker: PhantomData<&'handle RecvHandle>,
+    _marker: PhantomData<&'a RecvHandle<'a>>,
 }
 
 impl MsgBuf<'_> {
@@ -260,82 +269,87 @@ impl MsgBuf<'_> {
 
 /// Note:
 /// This races with [`RecvState::commit_buf_state()`] when setting `atomic_wait`.
-impl Drop for RecvHandle {
+impl Drop for RecvHandle<'_> {
     fn drop(&mut self) {
         let _span = info_span!(
             "RecvHandle::drop()",
-            slot.start = ?self.slot.start(),
-            slot.end = ?self.slot.end(),
-            free = ?self.free
+            ?self.from,
+            ?self.free
         )
         .entered();
-        let phase = self.buf.slot_buf();
-        let free = &mut self.free;
 
-        let atomic_free = &self.buf.atomic_state().free;
-
-        info!(
-            slot.start = ?self.slot.start(),
-            slot.end = ?self.slot.end(),
-            wait = ?Info(self.buf.atomic_state().wait.load(Relaxed)),
-            ?free,
-            "dropping handle"
-        );
-
-        let atomic_wait = &self.buf.atomic_state().wait;
-        let mut wait = atomic_wait.load(Acquire);
-        match phase.free_slots(
-            self.slot.clone(),
-            Info(wait).slot_pos() - WrappingUsize::ONE,
-            |new_slot| {
-                free.set_slot_pos(new_slot);
-                atomic_free.store(free.0, Release);
-            },
-        ) {
-            FreeReturn::Successful => {
-                info!("fast_path");
-            }
-            FreeReturn::Selected { slot: selected } => {
-                info!(?selected, ?free, "slow_path");
-            }
-            FreeReturn::AllSlotsDead => {
-                atomic_free.store(free.0, Release);
-                'all_slots_dead: loop {
-                    info!(?free, "all slots dead");
-                    let new_wait = Info(wait).with_all_slots_dead(true).0;
-                    match atomic_wait.compare_exchange(wait, new_wait, Release, Acquire) {
-                        Ok(_) => {
-                            info!("successfully set all slots dead");
-                            return;
-                        }
-                        Err(actual) => {
-                            let old_pos = Info(wait).slot_pos();
-                            wait = actual;
-                            let until = Info(wait).slot_pos();
-                            if old_pos != until {
-                                match self.buf.slot_buf().set_in_search_range(old_pos..=until, |new_slot| {
-                                    free.set_slot_pos(new_slot);
-                                    atomic_free.store(free.0, Release);
-                                    info!(?free, "commit");
-                                }) {
-                                    FreeReturn::Successful => {
-                                        info!("fast_path");
-                                        return;
-                                    }
-                                    FreeReturn::Selected { slot: selected } => {
-                                        info!(?selected, ?free, "slow_path");
-                                        return;
-                                    }
-                                    FreeReturn::AllSlotsDead => {
-                                        continue 'all_slots_dead;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        let RecvHandle { buf, from, free: new_value, span: _ } = &self;
+        let SharedState { wait, free } = &self.buf.shared;
+        let mut value = Info(0);
+        free.advance(wait, wait, buf, &mut value, *from, *new_value);
+        info!(?value, "dropped handle");
+        // let phase = self.buf.slot_buf();
+        // let free = &mut self.free;
+        //
+        // let atomic_free = &self.buf.atomic_state().free;
+        //
+        // info!(
+        //     slot.start = ?self.slot.start(),
+        //     slot.end = ?self.slot.end(),
+        //     wait = ?Info(self.buf.atomic_state().wait.load(Relaxed)),
+        //     ?free,
+        //     "dropping handle"
+        // );
+        //
+        // let atomic_wait = &self.buf.atomic_state().wait;
+        // let mut wait = atomic_wait.load(Acquire);
+        // match phase.free_slots(
+        //     self.slot.clone(),
+        //     Info(wait).slot_pos() - WrappingUsize::ONE,
+        //     |new_slot| {
+        //         free.set_slot_pos(new_slot);
+        //         atomic_free.store(free.0, Release);
+        //     },
+        // ) {
+        //     FreeReturn::Successful => {
+        //         info!("fast_path");
+        //     }
+        //     FreeReturn::Selected { slot: selected } => {
+        //         info!(?selected, ?free, "slow_path");
+        //     }
+        //     FreeReturn::AllSlotsDead => {
+        //         atomic_free.store(free.0, Release);
+        //         'all_slots_dead: loop {
+        //             info!(?free, "all slots dead");
+        //             let new_wait = Info(wait).with_all_slots_dead(true).0;
+        //             match atomic_wait.compare_exchange(wait, new_wait, Release, Acquire) {
+        //                 Ok(_) => {
+        //                     info!("successfully set all slots dead");
+        //                     return;
+        //                 }
+        //                 Err(actual) => {
+        //                     let old_pos = Info(wait).slot_pos();
+        //                     wait = actual;
+        //                     let until = Info(wait).slot_pos();
+        //                     if old_pos != until {
+        //                         match self.buf.slot_buf().set_in_search_range(old_pos..=until, |new_slot| {
+        //                             free.set_slot_pos(new_slot);
+        //                             atomic_free.store(free.0, Release);
+        //                             info!(?free, "commit");
+        //                         }) {
+        //                             FreeReturn::Successful => {
+        //                                 info!("fast_path");
+        //                                 return;
+        //                             }
+        //                             FreeReturn::Selected { slot: selected } => {
+        //                                 info!(?selected, ?free, "slow_path");
+        //                                 return;
+        //                             }
+        //                             FreeReturn::AllSlotsDead => {
+        //                                 continue 'all_slots_dead;
+        //                             }
+        //                         }
+        //                     }
+        //                 }
+        //             }
+        //         }
+        //     }
+        // }
     }
 }
 

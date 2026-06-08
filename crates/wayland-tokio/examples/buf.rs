@@ -1,18 +1,25 @@
-use crate::protocols::wayland::{wl_display, wl_registry};
 use ecs_compositor_core::{Message, RawSliceExt, Value, message_header, new_id, object};
 use ecs_compositor_tokio::{
     buf::{
         AsyncRecv, IoCount,
         recv::{
-            self, Info, RecvBuf, RecvRef,
+            self, Info, RecvBuf, RecvHandle,
             io::RecvState,
-            recv_stream::{interface, prelude::*},
+            positions::FieldStorage,
+            recv_handle::Offset,
+            recv_stream::{SelectList, interface, prelude::*},
         },
     },
     msg_io::cmsg_cursor::{self, CmsgCursor},
 };
-use ecs_helpers::tracing::setup_tracing;
-use futures::future;
+use ecs_helpers::{
+    protocols::{
+        self,
+        wayland::{wl_display, wl_registry},
+    },
+    tracing::setup_tracing,
+};
+use futures::{Stream, TryStreamExt};
 use libc::{CMSG_SPACE, MSG_DONTWAIT, SCM_RIGHTS, SOL_SOCKET, cmsghdr, msghdr};
 use std::{
     cmp, env,
@@ -23,115 +30,217 @@ use std::{
     num::NonZero,
     os::{
         fd::{AsRawFd, RawFd},
-        unix::net::{SocketAddr, UnixStream},
+        unix::net::UnixStream,
     },
     path::PathBuf,
-    pin::pin,
+    pin::{Pin, pin},
     ptr::null_mut,
-    sync::atomic::Ordering::Relaxed,
     task::{Context, Poll, ready},
 };
 use tokio::io::unix::AsyncFd;
-use tracing::{debug, info, instrument, trace, warn};
-
-mod protocols;
+use tracing::{debug, info, trace, warn};
 
 #[tokio::main]
 async fn main() -> io::Result<()> {
     inner().await
 }
 
+trait ConnectionRecvBuf<'buf> {
+    type Sock: AsyncRecv;
+    type Callback<'c>: recv::io::Callback
+    where
+        Self: 'c;
+    fn access(
+        self: Pin<&'_ mut Self>,
+    ) -> (
+        &'_ mut RecvState,
+        Pin<&'_ mut Self::Sock>,
+        &'buf RecvBuf,
+        Self::Callback<'_>,
+    );
+    fn recv(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<(
+        Option<RecvHandle<'buf>>,
+        Option<io::Error>,
+        Option<io::Error>,
+    )> {
+        let (state, sock, buf, mut callback) = self.access();
+        state.recv(sock, buf, &mut callback, cx)
+    }
+}
+
+struct Receiver<'buf, 'a, Sock: AsyncRecv> {
+    sock: Pin<&'a mut Sock>,
+    buf: &'buf RecvBuf,
+    state: &'a mut RecvState,
+}
+
+impl<'buf, 'a, Sock: AsyncRecv> Receiver<'buf, 'a, Sock> {
+    fn new(sock: Pin<&'a mut Sock>, buf: &'buf RecvBuf, state: &'a mut RecvState) -> Self {
+        Self { sock, buf, state }
+    }
+
+    fn stream<List: SelectList>(self, list: List) -> RecvStream<'buf, (Self, List)> {
+        RecvStream { recv: (self, list), err: None, handle: None }
+    }
+}
+
+struct ReceiverCb<'a, List: SelectList> {
+    list: &'a mut List,
+}
+
+impl<'a, List: SelectList> recv::io::Callback for ReceiverCb<'a, List> {
+    fn fd_count(&mut self, hdr: message_header) -> usize {
+        self.list.hdr_fdcount(hdr).expect("unknown object").0
+    }
+    fn should_include(&mut self, _: message_header) -> bool {
+        true
+    }
+    fn slot_count(&mut self, _count: usize) -> usize {
+        1
+    }
+}
+
+impl<'buf, Sock, List> ConnectionRecvBuf<'buf> for (Receiver<'buf, '_, Sock>, List)
+where
+    Sock: AsyncRecv,
+    List: SelectList,
+{
+    type Sock = Sock;
+    type Callback<'c>
+        = ReceiverCb<'c, List>
+    where
+        Self: 'c;
+    fn access(
+        self: Pin<&mut Self>,
+    ) -> (
+        &mut RecvState,
+        Pin<&mut Sock>,
+        &'buf RecvBuf,
+        Self::Callback<'_>,
+    ) {
+        let (Receiver { sock, buf, state }, list) = unsafe { self.get_unchecked_mut() };
+        (state, sock.as_mut(), buf, ReceiverCb { list })
+    }
+}
+
+trait GetList {
+    type List: SelectList;
+    fn list(&self) -> &Self::List;
+}
+
+impl<Sock, List> GetList for (Receiver<'_, '_, Sock>, List)
+where
+    Sock: AsyncRecv,
+    List: SelectList,
+{
+    type List = List;
+
+    fn list(&self) -> &Self::List {
+        &self.1
+    }
+}
+
+struct RecvStream<'buf, Recv: ConnectionRecvBuf<'buf> + GetList> {
+    recv: Recv,
+    err: Option<io::Error>,
+    handle: Option<(Offset, RecvHandle<'buf>)>,
+}
+
+impl<'buf, Recv: ConnectionRecvBuf<'buf> + GetList> Stream for RecvStream<'buf, Recv> {
+    type Item = io::Result<<Recv::List as SelectList>::Output>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        loop {
+            let (mut s_recv, s_err, s_handle) = unsafe {
+                let Self { recv, err, handle } = self.as_mut().get_unchecked_mut();
+                (Pin::new_unchecked(recv), err, handle)
+            };
+
+            if let Some(err) = s_err.take() {
+                return Poll::Ready(Some(Err(err)));
+            }
+
+            let (offset, handle) = match s_handle {
+                None => {
+                    let (h, io_err, parse_err) = ready!(s_recv.as_mut().recv(cx));
+                    if let Some(err) = io_err {
+                        *s_err = parse_err;
+                        return Poll::Ready(Some(Err(err)));
+                    } else if let Some(err) = parse_err {
+                        return Poll::Ready(Some(Err(err)));
+                    }
+
+                    match h {
+                        Some(mut h) => {
+                            let stream = h.receive_stream(s_recv.list());
+
+                            s_handle.insert((stream.offset(), h))
+                        }
+                        None => return Poll::Ready(None),
+                    }
+                }
+                Some(handle) => handle,
+            };
+
+            let mut stream = handle.receive_stream_with_offset(s_recv.list(), *offset);
+            let res = stream.next();
+            *offset = stream.offset();
+
+            match res {
+                Some(val) => break Poll::Ready(Some(val.map_err(Into::into))),
+                None => {
+                    *s_handle = None;
+                    continue;
+                }
+            };
+        }
+    }
+}
+
+#[allow(clippy::await_holding_lock)]
 async fn inner() -> io::Result<()> {
     setup_tracing();
 
-    let mut buf = RecvBuf::new();
-    let buf = unsafe { RecvRef::new(&mut buf) };
-    let mut state = RecvState::new();
-
-    let mut sock = pin!(Sock::new());
-    let mut callback = Callback::new();
+    let buf = RecvBuf::new();
+    let state = &mut buf.unshared.lock().unwrap();
+    let sock = pin!(Sock::new());
 
     send_get_registry(sock.fd.get_ref())?;
 
     info!(
-        buf.free = ?Info(buf.atomic_state().free.load(Relaxed)),
-        buf.wait = ?Info(buf.atomic_state().wait.load(Relaxed)),
-        buf.recv = ?state.recv,
+        buf.free = ?Info(buf.shared.free.load()),
+        buf.wait = ?Info(buf.shared.wait.load()),
+        // buf.recv = ?state.recv,
         "initial state",
     );
 
+    let receiver = Receiver::new(sock, &buf, state);
+
     let wl_display = object::<wl_display::wl_display>::from_id(1.try_into().unwrap());
     let wl_registry = object::<wl_registry::wl_registry>::from_id(2.try_into().unwrap());
-    loop {
-        let (handle, io_err, parse_err) = future::poll_fn(|cx| state.recv(sock.as_mut(), buf, &mut callback, cx)).await;
-        let Some(mut handle) = handle else {
-            info!(
-                err = ?(io_err, parse_err),
 
-                handle = ?handle,
-
-                buf.free = ?Info(buf.atomic_state().free.load(Relaxed)),
-                buf.wait = ?Info(buf.atomic_state().wait.load(Relaxed)),
-                buf.recv = ?state.recv,
-
-                state.socket_closed = ?state.socket_closed,
-
-                state.recv_data_hold = ?state.recv_data_hold,
-                state.recv_ctrl_hold = ?state.recv_ctrl_hold,
-
-                state.free_data_hold = ?state.free_data_hold,
-                state.free_ctrl_hold = ?state.free_ctrl_hold,
-
-                sock = ?UnixSock::new(&sock.fd),
-
-                ?callback,
-            );
-
-            break;
-        };
-        info!(
-            err = ?(io_err, parse_err),
-
-            handle.slot.start = ?handle.slot().start(),
-            handle.slot.end   = ?handle.slot().end(),
-            handle.data = ?handle.data(),
-            handle.ctrl = ?handle.ctrl(),
-            handle.free = ?handle.free(),
-
-            buf.free = ?Info(buf.atomic_state().free.load(Relaxed)),
-            buf.wait = ?Info(buf.atomic_state().wait.load(Relaxed)),
-            buf.recv = ?state.recv,
-
-            state.socket_closed = ?state.socket_closed,
-
-            state.recv_data_hold = ?state.recv_data_hold,
-            state.recv_ctrl_hold = ?state.recv_ctrl_hold,
-
-            state.free_data_hold = ?state.free_data_hold,
-            state.free_ctrl_hold = ?state.free_ctrl_hold,
-
-            sock = ?UnixSock::new(&sock.fd),
-
-            ?callback,
-        );
-
-        {
-            use {wl_display::event as wl_display, wl_registry::event as wl_registry};
-
-            for res in handle.iter_messages((
-                interface::<(wl_display::error, wl_display::delete_id)>([wl_display]),
-                interface::<(wl_registry::global, wl_registry::global_remove)>([wl_registry]),
-            )) {
-                match res? {
-                    Interface2::I1(Opcode2::O1(msg)) => println!("{msg}"),
-                    Interface2::I1(Opcode2::O2(msg)) => println!("{msg}"),
-                    Interface2::I2(Opcode2::O1(msg)) => println!("{msg}"),
-                    Interface2::I2(Opcode2::O2(msg)) => println!("{msg}"),
-                }
+    let stream = {
+        use wl_display::event as wl_display;
+        use wl_registry::event as wl_registry;
+        pin!(receiver.stream((
+            interface::<(wl_display::error, wl_display::delete_id)>([wl_display]),
+            interface::<(wl_registry::global, wl_registry::global_remove)>([wl_registry]),
+        )))
+    };
+    stream
+        .try_for_each(|res| async {
+            match res {
+                Interface2::I1(Opcode2::O1(msg)) => println!("{msg}\n"),
+                Interface2::I1(Opcode2::O2(msg)) => println!("{msg}"),
+                Interface2::I2(Opcode2::O1(msg)) => println!("{msg}"),
+                Interface2::I2(Opcode2::O2(msg)) => println!("{msg}"),
             }
-            println!()
-        }
-    }
+            Ok(())
+        })
+        .await?;
 
     Ok(())
 }
@@ -339,46 +448,5 @@ impl AsyncRecv for Sock {
             debug!(data_count, ctrl_count, "return");
             break Poll::Ready(Ok(IoCount { data: data_count, ctrl: ctrl_count }));
         }
-    }
-}
-
-#[derive(Debug)]
-struct Callback {}
-
-impl Callback {
-    fn new() -> Self {
-        Self {}
-    }
-}
-
-impl recv::io::Callback for Callback {
-    fn fd_count(&mut self, _hdr: message_header) -> usize {
-        0
-    }
-
-    #[instrument]
-    fn should_include(&mut self, hdr: message_header) -> bool {
-        true
-    }
-
-    fn slot_count(&mut self, count: usize) -> usize {
-        count
-    }
-
-    fn finish(&mut self) {}
-}
-
-#[allow(dead_code)]
-#[derive(Debug)]
-struct UnixSock {
-    fd: RawFd,
-    local: SocketAddr,
-    peer: SocketAddr,
-}
-
-impl UnixSock {
-    pub fn new(sock: &AsyncFd<UnixStream>) -> Self {
-        let sock = sock.get_ref();
-        Self { fd: sock.as_raw_fd(), local: sock.local_addr().unwrap(), peer: sock.peer_addr().unwrap() }
     }
 }

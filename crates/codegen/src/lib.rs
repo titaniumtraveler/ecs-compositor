@@ -6,6 +6,7 @@ pub use self::builder::Wayland;
 pub mod builder;
 mod config;
 mod generate;
+pub mod new;
 
 // pub fn protocol(stream: TokenStream) -> TokenStream {
 //     parse_macro_input!(stream as GenerateConfig).into_token_stream()

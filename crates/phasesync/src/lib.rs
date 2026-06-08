@@ -53,12 +53,21 @@ impl<const MAX: usize, const LEN: usize> Phasesync<MAX, LEN> {
         self.slow_path(slots, until, commit)
     }
 
-    fn fast_path(&self, slots: RangeInclusive<Pos<MAX>>) -> bool {
+    pub fn fast_path(&self, slots: RangeInclusive<Pos<MAX>>) -> bool {
         Self::chunk_iter(slots).map(self.load_chunk_fn()).all(
             |LoadedChunk { chunk, mask, val, .. }| {
                 try_while(chunk, val, |val| val & mask == mask, |val| val & !mask)
             },
         )
+    }
+
+    // reset all slots to `1u1`
+    pub fn reset_slots(&self, slots: RangeInclusive<Pos<MAX>>) {
+        Self::chunk_iter(slots.clone())
+            .map(self.load_chunk_fn())
+            .for_each(|LoadedChunk { chunk, mask, val, .. }| {
+                assert!(try_while(chunk, val, |_| true, |val| val | mask))
+            });
     }
 
     // TODO: actually document the steps involved
@@ -68,12 +77,7 @@ impl<const MAX: usize, const LEN: usize> Phasesync<MAX, LEN> {
         until: Pos<MAX>,
         commit: impl FnMut(Pos<MAX>),
     ) -> FreeReturn<MAX> {
-        // re-set all slots to `1u1`
-        Self::chunk_iter(slots.clone())
-            .map(self.load_chunk_fn())
-            .for_each(|LoadedChunk { chunk, mask, val, .. }| {
-                assert!(try_while(chunk, val, |_| true, |val| val | mask))
-            });
+        self.reset_slots(slots.clone());
 
         let search_range = {
             let upper = slots.into_inner().1;
@@ -125,6 +129,54 @@ impl<const MAX: usize, const LEN: usize> Phasesync<MAX, LEN> {
                 None
             })
             .unwrap_or(FreeReturn::AllSlotsDead)
+    }
+
+    pub fn set_in_search_range_with_commit(
+        &self,
+        search_range: RangeInclusive<Pos<MAX>>,
+        mut commit: impl FnMut(Pos<MAX>),
+    ) -> FreeReturn<MAX> {
+        let end = *search_range.end();
+        Self::chunk_iter(search_range)
+            .map(self.load_chunk_fn())
+            .find_map(|LoadedChunk { chunk, mut mask, mut val, info }| {
+                let mut lower = info.lower;
+                while let Some(index) = lowest_one(val & mask).map(WrappingU6::new) {
+                    let slot = Pos { chunk: info.chunk, index };
+
+                    if let Some(prev_index) = (*index)
+                        .checked_sub(1)
+                        .filter(|&prev_index| *lower < prev_index)
+                    {
+                        match try_while_mut(
+                            chunk,
+                            &mut val,
+                            |val| val & (1 << *index) == 1,
+                            |val| val | bitmask_range(*lower, prev_index),
+                        ) {
+                            true => mask = bitmask_range(prev_index, *info.upper),
+                            false => continue,
+                        }
+                    }
+
+                    commit(slot);
+
+                    match try_while_mut(
+                        chunk,
+                        &mut val,
+                        |val| val & (1 << *index) >> *index == 1,
+                        |val| val & !(1 << *index),
+                    ) {
+                        true => return Some(FreeReturn::Selected { slot }),
+                        false => lower = index,
+                    }
+                }
+                None
+            })
+            .unwrap_or_else(|| {
+                commit(end);
+                FreeReturn::AllSlotsDead
+            })
     }
 
     /// Iterator over the range of bits of each chunk described by `slots`.

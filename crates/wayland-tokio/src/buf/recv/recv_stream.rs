@@ -1,6 +1,6 @@
 use crate::buf::recv::{
     RecvHandle,
-    recv_handle::{Buf, Cursor},
+    recv_handle::{Buf, Cursor, Offset},
 };
 use ecs_compositor_core::{Interface, Message, message_header, object};
 use std::marker::PhantomData;
@@ -16,15 +16,24 @@ pub mod prelude {
     };
 }
 
-pub fn receive_stream<'a, S: SelectList<'a>>(handle: &'a mut RecvHandle, select: S) -> ReceiveStream<'a, S> {
+pub fn receive_stream<'buf, 'a, S: SelectList>(
+    handle: &'a mut RecvHandle<'buf>,
+    select: &'a S,
+) -> ReceiveStream<'buf, 'a, S> {
     ReceiveStream { handle: handle.cursor(), select }
 }
-pub struct ReceiveStream<'a, S: SelectList<'a>> {
-    handle: Cursor<'a>,
-    select: S,
+pub struct ReceiveStream<'buf, 'inner, S: SelectList> {
+    pub(crate) handle: Cursor<'buf, 'inner>,
+    pub(crate) select: &'inner S,
 }
 
-impl<'a, S: SelectList<'a>> Iterator for ReceiveStream<'a, S> {
+impl<S: SelectList> ReceiveStream<'_, '_, S> {
+    pub fn offset(&self) -> Offset {
+        self.handle.offset
+    }
+}
+
+impl<S: SelectList> Iterator for ReceiveStream<'_, '_, S> {
     type Item = ecs_compositor_core::primitives::Result<S::Output>;
     fn next(&mut self) -> Option<Self::Item> {
         let mut index = None;
@@ -42,17 +51,17 @@ impl<'a, S: SelectList<'a>> Iterator for ReceiveStream<'a, S> {
     }
 }
 
-pub fn interface<'a, T: OpcodeList<'a>>(list: impl ObjectIdList) -> (PhantomData<(&'a (), T)>, impl ObjectIdList) {
+pub fn interface<'a, T: OpcodeList>(list: impl ObjectIdList) -> (PhantomData<(&'a (), T)>, impl ObjectIdList) {
     (PhantomData::<(&(), T)>, list)
 }
 
-pub trait Select<'a> {
-    type Opcodes: OpcodeList<'a>;
+pub trait Select {
+    type Opcodes: OpcodeList;
     type Ids: ObjectIdList;
     fn list(&self) -> &Self::Ids;
 }
 
-impl<'a, O: OpcodeList<'a>, L: ObjectIdList> Select<'a> for (PhantomData<(&'a (), O)>, L) {
+impl<O: OpcodeList, L: ObjectIdList> Select for (PhantomData<(&(), O)>, L) {
     type Opcodes = O;
     type Ids = L;
     fn list(&self) -> &Self::Ids {
@@ -60,7 +69,7 @@ impl<'a, O: OpcodeList<'a>, L: ObjectIdList> Select<'a> for (PhantomData<(&'a ()
     }
 }
 
-pub trait SelectList<'a> {
+pub trait SelectList {
     type Index;
     type Output;
     fn hdr_fdcount(&self, hdr: message_header) -> Option<(usize, Self::Index)>;
@@ -86,7 +95,7 @@ impl<I: Interface> ObjectIdList for [object<I>] {
     }
 }
 
-pub trait OpcodeList<'data> {
+pub trait OpcodeList {
     type Index;
     type Output;
     fn fd_count(hdr: message_header) -> Option<(usize, Self::Index)>;
@@ -214,7 +223,7 @@ macro_rules! impl_opcode {
           $( $name($name), )+
         }
 
-        impl<'a, $($name: Message<'a>,)+> OpcodeList<'a> for ($($name,)+)
+        impl<'a, $($name: Message<'a>,)+> OpcodeList for ($($name,)+)
         {
           type Index = $list<$(ignore!($name),)+>;
           type Output = $list<$($name,)+>;
@@ -265,18 +274,18 @@ macro_rules! impl_interface {
         pub enum $list<$($name,)+> {
             $($name($name),)+
         }
-        impl<'data, $($name: Select<'data>,)+> SelectList<'data> for ($($name,)+) {
-            type Index = $list<$(<$name::Opcodes as OpcodeList<'data>>::Index,)+>;
-            type Output = $list<$(<$name::Opcodes as OpcodeList<'data>>::Output,)+>;
+        impl<$($name: Select,)+> SelectList for ($($name,)+) {
+            type Index = $list<$(<$name::Opcodes as OpcodeList>::Index,)+>;
+            type Output = $list<$(<$name::Opcodes as OpcodeList>::Output,)+>;
             fn hdr_fdcount(&self, hdr: message_header) -> Option<(usize, Self::Index)> {
-                fn check_object<'a, S, Index>(
+                fn check_object<S, Index>(
                     fd_count: &mut Option<(usize, Index)>,
                     list: &S::Ids,
-                    fn_index: impl FnOnce(<S::Opcodes as OpcodeList<'a>>::Index) -> Index,
+                    fn_index: impl FnOnce(<S::Opcodes as OpcodeList>::Index) -> Index,
                     hdr: message_header,
                 ) -> bool
                 where
-                    S: Select<'a>,
+                    S: Select,
                 {
                     if list.contains_object(hdr)
                         && let Some((count, index)) = S::Opcodes::fd_count(hdr)

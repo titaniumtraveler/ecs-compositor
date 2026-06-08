@@ -1,10 +1,9 @@
+use libc::iovec;
 use std::{
     io,
     pin::Pin,
     task::{Context, Poll},
 };
-
-use libc::iovec;
 
 pub mod macros;
 pub mod recv;

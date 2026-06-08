@@ -94,3 +94,9 @@ impl<const MAX: usize> ChunkInfo<MAX> {
         *self.lower..=*self.upper
     }
 }
+
+impl<const MAX: usize> From<Pos<MAX>> for ChunkInfo<MAX> {
+    fn from(Pos { chunk, index }: Pos<MAX>) -> Self {
+        Self { chunk, lower: index, upper: index }
+    }
+}
