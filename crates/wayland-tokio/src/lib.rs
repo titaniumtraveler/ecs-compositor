@@ -10,6 +10,7 @@ macro_rules! new_id {
 // mod buffer;
 pub mod buf;
 pub mod connection;
+mod dispatch;
 mod drive_io;
 pub mod handle;
 pub mod msg_io;

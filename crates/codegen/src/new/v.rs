@@ -5,6 +5,9 @@ use crate::new::{
         PathSegmentBuilder, TypeBuilderExt,
     },
     d, display_err, doc, ident,
+    index::{
+        EnumEntryIdx, EnumIdx, EventIdx, Idx, IfaceIdx, MessageArgIdx, MessageIdx, MessageKind, ProtoIdx, RequestIdx,
+    },
     iter_map_fn::IteratorExt,
 };
 use proc_macro2::{Delimiter, Group, Literal, Punct, Spacing, TokenStream, TokenTree};
@@ -18,7 +21,7 @@ use syn::{
     Result, ReturnType, Signature, Stmt, Token, Type, TypePath, TypeReference, TypeTuple, UseTree, Variant,
     punctuated::Punctuated,
 };
-use wayland_scanner_lib::protocol::{self as data, Arg, Entry, Interface, Message, Protocol, Type as ArgType};
+use wayland_scanner_lib::protocol::{self as data, Arg, Interface, Message, Protocol, Type as ArgType};
 
 pub fn main(mut w: impl Write, store: &mut ProtocolStore) -> Result<()> {
     let tokens = DefaultConfig { store }.protocols()?.into_token_stream();
@@ -75,22 +78,52 @@ impl<'a> CodegenInterface<'a> for DefaultConfig<'a> {
 }
 pub trait CodegenInterface<'store> {
     fn store(&self) -> &'store ProtocolStore;
+    fn protocol_count(&mut self) -> usize {
+        self.store().protocols.len()
+    }
+    fn interface_count(&mut self, idx: ProtoIdx) -> usize {
+        eprintln!("proto={}", self.store()[idx].name);
+        self.store()[idx].interfaces.len()
+    }
+    fn request_count(&mut self, idx: IfaceIdx) -> usize {
+        eprintln!("iface={:#?}", self.store()[idx].name);
+        dbg!(self.store()[idx].requests.len())
+    }
+    fn request_arg_count(&mut self, idx: RequestIdx) -> usize {
+        eprintln!("request={}", self.store()[idx].name);
+        dbg!(self.store()[idx].args.len())
+    }
+    fn event_count(&mut self, idx: IfaceIdx) -> usize {
+        eprintln!("iface={}", self.store()[idx].name);
+        self.store()[idx].events.len()
+    }
+    fn event_arg_count(&mut self, idx: EventIdx) -> usize {
+        eprintln!("events={}", self.store()[idx].name);
+        self.store()[idx].args.len()
+    }
+    fn enum_count(&mut self, idx: IfaceIdx) -> usize {
+        eprintln!("iface={}", self.store()[idx].name);
+        self.store()[idx].enums.len()
+    }
+    fn enum_entry_count(&mut self, idx: EnumIdx) -> usize {
+        eprintln!("enum={}", self.store()[idx].name);
+        self.store()[idx].entries.len()
+    }
+
     fn protocols(&mut self) -> Result<ItemMod> {
         Ok(ItemMod::builder()
             .vis_pub()
             .ident(ident("protocols"))
             .content(Some((
                 d(),
-                self.store()
-                    .protocols
-                    .iter()
-                    .map(|protocol| self.protocol_mod(protocol).map(Item::Mod))
+                (0..self.protocol_count())
+                    .map(|idx| self.protocol_mod(ProtoIdx([idx])).map(Item::Mod))
                     .collect::<Result<_>>()?,
             )))
             .0)
     }
 
-    fn protocol_mod(&mut self, protocol: &Protocol) -> Result<ItemMod> {
+    fn protocol_mod(&mut self, idx: ProtoIdx) -> Result<ItemMod> {
         Ok(ItemMod::builder()
             .vis_pub()
             .attrs(
@@ -109,60 +142,59 @@ pub trait CodegenInterface<'store> {
                 )]
                 .to_vec(),
             )
-            .ident(self.ident(&protocol.name))
-            .content(Some((d(), self.protocol_mod_items(protocol)?)))
+            .ident(self.name(idx))
+            .content(Some((d(), self.protocol_mod_items(idx)?)))
             .0)
     }
-    fn protocol_mod_items(&mut self, protocol: &Protocol) -> Result<Vec<Item>> {
-        protocol
-            .interfaces
-            .iter()
-            .map(|iface| self.interface_mod(iface).map(Item::Mod))
+    fn protocol_mod_items(&mut self, idx: ProtoIdx) -> Result<Vec<Item>> {
+        (0..self.interface_count(idx))
+            .map(|iface| self.interface_mod(idx.iface(iface)).map(Item::Mod))
             .collect::<Result<_>>()
     }
 
-    fn interface_mod(&mut self, interface: &Interface) -> Result<ItemMod> {
+    fn interface_mod(&mut self, idx: IfaceIdx) -> Result<ItemMod> {
         Ok(ItemMod::builder()
             .vis_pub()
-            .ident(self.ident(&interface.name))
-            .content(Some((d(), self.interface_mod_items(interface)?)))
+            .ident(self.name(idx))
+            .content(Some((d(), self.interface_mod_items(idx)?)))
             .0)
     }
-    fn interface_mod_items(&mut self, iface: &Interface) -> Result<Vec<Item>> {
+    fn interface_mod_items(&mut self, idx: IfaceIdx) -> Result<Vec<Item>> {
         Ok([]
             .into_iter()
             .chain([
-                Item::Use(self.interface_imports(iface)?),
-                Item::Struct(self.interface_struct(iface)?),
-                Item::Impl(self.interface_impl(iface)?),
+                Item::Use(self.interface_imports(idx)?),
+                Item::Struct(self.interface_struct(idx)?),
+                Item::Impl(self.interface_impl(idx)?),
             ])
             .chain(
-                match iface.enums.iter().any(|enum_| enum_.name == "error") {
-                    true => Some(Item::Impl(self.interface_error(iface)?)),
+                match self.store()[idx].enums.iter().any(|enum_| enum_.name == "error") {
+                    true => Some(Item::Impl(self.interface_error(idx)?)),
                     false => None,
                 },
             )
             .chain([
-                Item::Mod(self.message_mod_event(iface)?),
-                Item::Mod(self.message_mod_request(iface)?),
-                Item::Mod(self.enum_mod(iface)?),
+                Item::Mod(self.message_mod(idx, MessageKind::Request)?),
+                Item::Mod(self.message_mod(idx, MessageKind::Event)?),
+                Item::Mod(self.enum_mod(idx)?),
             ])
             .collect())
     }
 
-    fn interface_imports(&mut self, iface: &Interface) -> Result<ItemUse> {
+    fn interface_imports(&mut self, idx: IfaceIdx) -> Result<ItemUse> {
         use use_tree::*;
 
-        let imports = match iface.enums.iter().any(|enum_| enum_.name == "error") {
+        let imports = match self.store()[idx].enums.iter().any(|enum_| enum_.name == "error") {
             true => g([n("Interface"), n("InterfaceError")]),
             false => n("Interface"),
         };
         Ok(ItemUse::builder().tree(p("ecs_compositor_core", p("new", imports))).0)
     }
-    fn interface_struct(&mut self, interface: &Interface) -> Result<ItemStruct> {
+    fn interface_struct(&mut self, idx: IfaceIdx) -> Result<ItemStruct> {
+        let iface = &self.store()[idx];
         Ok(ItemStruct::builder()
             .attrs(
-                doc(&None, &interface.description, AttrStyle::Outer)
+                doc(&None, &iface.description, AttrStyle::Outer)
                     .chain(
                         [
                             attr_list(
@@ -178,12 +210,13 @@ pub trait CodegenInterface<'store> {
                     .collect::<Result<_>>()?,
             )
             .vis_pub()
-            .ident(self.ident(&interface.name))
+            .ident(self.name(idx))
             .0)
     }
-    fn interface_impl(&mut self, iface: &Interface) -> Result<ItemImpl> {
+    fn interface_impl(&mut self, idx: IfaceIdx) -> Result<ItemImpl> {
+        let iface = &self.store()[idx];
         Ok(ItemImpl::builder()
-            .impl_trait(self.trait_interface(iface), self.type_interface(iface))
+            .impl_trait(self.trait_interface(idx), self.type_interface(idx))
             .items(
                 [
                     impl_item_const("NAME", type_ref_str(), Literal::string(&iface.name)),
@@ -197,7 +230,7 @@ pub trait CodegenInterface<'store> {
                             .ident(ident("DEFAULT"))
                             .ty(C(ident("Self")).ty().0)
                             .expr(Expr::Path(
-                                ExprPath::builder().path(self.ident(&iface.name).into()).0,
+                                ExprPath::builder().path(self.name(idx).into()).0,
                             ))
                             .0,
                     ),
@@ -206,12 +239,9 @@ pub trait CodegenInterface<'store> {
             )
             .0)
     }
-    fn interface_error(&mut self, iface: &Interface) -> Result<ItemImpl> {
+    fn interface_error(&mut self, idx: IfaceIdx) -> Result<ItemImpl> {
         Ok(ItemImpl::builder()
-            .impl_trait(
-                self.trait_interface_error(iface),
-                self.type_interface(iface),
-            )
+            .impl_trait(self.trait_interface_error(idx), self.type_interface(idx))
             .items(
                 [impl_item_type(
                     "Error",
@@ -225,58 +255,40 @@ pub trait CodegenInterface<'store> {
             .0)
     }
 
-    fn message_mod_event(&mut self, iface: &Interface) -> Result<ItemMod> {
-        let dir = self.type_dir_event();
-        let imports = self.message_imports(iface, &iface.events, "Event")?;
+    fn message_mod(&mut self, idx: IfaceIdx, kind: MessageKind) -> Result<ItemMod> {
         Ok(ItemMod::builder()
             .vis_pub()
-            .ident(ident("event"))
-            .content(Some((
-                d(),
-                self.message_mod_items(iface, imports, &iface.events, dir)?,
-            )))
-            .0)
-    }
-    fn message_mod_request(&mut self, iface: &Interface) -> Result<ItemMod> {
-        let dir = self.type_dir_request();
-        let imports = self.message_imports(iface, &iface.requests, "Request")?;
-        Ok(ItemMod::builder()
-            .vis_pub()
-            .ident(ident("request"))
-            .content(Some((
-                d(),
-                self.message_mod_items(iface, imports, &iface.requests, dir)?,
-            )))
+            .ident(ident(match kind {
+                MessageKind::Request => "request",
+                MessageKind::Event => "event",
+            }))
+            .content(Some((d(), self.message_mod_items(idx, kind)?)))
             .0)
     }
 
-    fn message_mod_items<'a>(
-        &mut self,
-        iface: &Interface,
-        imports: Option<ItemUse>,
-        messages: impl IntoIterator<Item = &'a Message>,
-        direction: Type,
-    ) -> Result<Vec<Item>> {
-        [imports.map(|imports| Ok(Item::Use(imports)))]
+    fn message_mod_items(&mut self, idx: IfaceIdx, kind: MessageKind) -> Result<Vec<Item>> {
+        [self.message_imports(idx, kind)?.map(|imports| Ok(Item::Use(imports)))]
             .into_iter()
             .flatten()
             .chain(
-                messages
-                    .into_iter()
-                    .enumerate()
-                    .map(|(opcode, msg)| {
+                (0..match kind {
+                    MessageKind::Request => self.request_count(idx),
+                    MessageKind::Event => self.event_count(idx),
+                })
+                    .map(|message| {
+                        let idx = idx.message(message, kind);
                         syn::Result::Ok([
-                            Item::Struct(self.message_struct(msg)?),
-                            Item::Impl(self.message_impl(iface, msg, opcode.try_into().unwrap(), direction.clone())?),
-                            Item::Impl(self.message_impl_encode(msg)?),
-                            Item::Impl(self.message_impl_decode(msg)?),
+                            Item::Struct(self.message_struct(idx)?),
+                            Item::Impl(self.message_impl(idx)?),
+                            Item::Impl(self.message_impl_encode(idx)?),
+                            Item::Impl(self.message_impl_decode(idx)?),
                         ])
                     })
                     .iter_flat_map(iter_flatten_or_err()),
             )
             .collect()
     }
-    fn message_imports(&mut self, iface: &Interface, messages: &[Message], direction: &str) -> Result<Option<ItemUse>> {
+    fn message_imports(&mut self, idx: IfaceIdx, kind: MessageKind) -> Result<Option<ItemUse>> {
         use use_tree::*;
         let primitives = |items: Punctuated<UseTree, Token![,]>| {
             if !items.is_empty() {
@@ -292,26 +304,40 @@ pub trait CodegenInterface<'store> {
                 None
             }
         };
+        let iface = &self.store()[idx];
+        let messages = match kind {
+            MessageKind::Request => &iface.requests,
+            MessageKind::Event => &iface.events,
+        };
+
         let traits = match messages.is_empty() {
             true => [].as_slice(),
             false => ["Message", "Buf", "BufLen", "Error", "Encode", "Decode"].as_slice(),
         };
 
         let imports: Punctuated<UseTree, Token![,]> = [
-            Some(&*iface.name).filter(|_| !messages.is_empty()).map(|name| {
-                let ident = self.ident(name);
-                p("super", n(ident))
-            }),
+            match messages.is_empty() {
+                false => Some(p("super", n(self.name(idx)))),
+                true => None,
+            },
             primitives(
                 UsedArgTypes::find(messages)
                     .iter()
-                    .chain(Some(direction).filter(|_| !messages.is_empty()).map(ident))
+                    .chain(
+                        Some(match kind {
+                            MessageKind::Request => "Request",
+                            MessageKind::Event => "Event",
+                        })
+                        .filter(|_| !messages.is_empty())
+                        .map(ident),
+                    )
                     .chain(traits.iter().map(|str| ident(str)))
                     .map(n)
                     .collect(),
             ),
             interfaces(
                 iter_used_interfaces(|| messages, self.store())
+                    .filter(|([proto, iface], _, _)| IfaceIdx([*proto, *iface]) != idx)
                     .map(|(_, proto, iface)| p(&*proto.name, p(&*iface.name, n(&*iface.name))))
                     .collect(),
             ),
@@ -325,7 +351,8 @@ pub trait CodegenInterface<'store> {
             false => Some(ItemUse::builder().tree(g_items(imports)).0),
         })
     }
-    fn message_struct(&mut self, msg: &Message) -> Result<ItemStruct> {
+    fn message_struct(&mut self, idx: MessageIdx) -> Result<ItemStruct> {
+        let msg = &self.store()[idx];
         Ok(ItemStruct::builder()
             .attrs(
                 doc(&None, &msg.description, AttrStyle::Outer)
@@ -352,10 +379,17 @@ pub trait CodegenInterface<'store> {
                     )
                     .0,
             )
-            .ident(self.ident(&msg.name))
+            .ident(self.name(idx))
             .fields(Fields::Named(
                 FieldsNamed::builder()
-                    .named(msg.args.iter().map(|v| self.message_struct_field(v)).collect::<Result<_>>()?)
+                    .named(
+                        (0..match idx.1 {
+                            MessageKind::Request => self.request_arg_count(RequestIdx(idx.0)),
+                            MessageKind::Event => self.event_arg_count(EventIdx(idx.0)),
+                        })
+                            .map(|arg| self.message_struct_field(idx.arg(arg)))
+                            .collect::<Result<_>>()?,
+                    )
                     .0,
             ))
             .0)
@@ -371,8 +405,15 @@ pub trait CodegenInterface<'store> {
         })
     }
 
-    fn message_arg_type(&mut self, arg: &Arg, static_lifetime: bool) -> Type {
+    fn message_arg_type(&mut self, idx: MessageArgIdx, static_lifetime: bool) -> Type {
         use wayland_scanner_lib::protocol::Type;
+        dbg!(idx);
+        eprintln!(
+            "\n{idx:?} = {:?}::{:?}",
+            self.store()[idx.iface()].name,
+            self.store()[idx.msg()].name,
+        );
+        let arg = &self.store()[idx];
         match &arg.typ {
             typ @ (Type::Int | Type::Uint | Type::Fixed | Type::Fd) => {
                 C(ident(match typ {
@@ -450,15 +491,37 @@ pub trait CodegenInterface<'store> {
         }
     }
 
-    fn message_struct_field(&mut self, arg: &Arg) -> Result<Field> {
+    fn message_struct_field(&mut self, idx: MessageArgIdx) -> Result<Field> {
+        let arg = &self.store()[idx];
+        eprintln!(
+            "\n{idx:?} = {:?}::{:?}.{:?}",
+            self.store()[idx.iface()].name,
+            self.store()[idx.msg()].name,
+            arg.name
+        );
+        eprintln!("after_idx {:?}", self.store()[idx]);
+        eprintln!("after_name {:?}", self.name(idx));
+        // for proto in &self.store().protocols {
+        //     eprintln!("proto={}", proto.name);
+        //     for iface in &proto.interfaces {
+        //         eprintln!("  iface={}", iface.name);
+        //         for request in &iface.requests {
+        //             eprintln!("    request={}", request.name);
+        //             for arg in &request.args {
+        //                 eprintln!("      arg={}", arg.name);
+        //             }
+        //         }
+        //     }
+        // }
         Ok(Field::builder()
             .attrs(doc(&arg.summary, &arg.description, AttrStyle::Outer).collect::<Result<_>>()?)
             .vis_pub()
-            .ident(Some(self.ident(&arg.name)))
-            .ty(self.message_arg_type(arg, false))
+            .ident(Some(self.name(idx)))
+            .ty(self.message_arg_type(idx, false))
             .0)
     }
-    fn message_impl_builder(&mut self, msg: &Message, explicit_lifetime: bool) -> ItemImplBuilder {
+    fn message_impl_builder(&mut self, idx: MessageIdx, explicit_lifetime: bool) -> ItemImplBuilder {
+        let msg = &self.store()[idx];
         ItemImpl::builder()
             .generics(
                 Generics::builder()
@@ -475,11 +538,12 @@ pub trait CodegenInterface<'store> {
                     )
                     .0,
             )
-            .self_ty(Box::new(self.message_impl_self_ty(msg, explicit_lifetime)))
+            .self_ty(Box::new(self.message_impl_self_ty(idx, explicit_lifetime)))
     }
-    fn message_impl_self_ty(&mut self, msg: &Message, explicit_lifetime: bool) -> Type {
+    fn message_impl_self_ty(&mut self, idx: MessageIdx, explicit_lifetime: bool) -> Type {
+        let msg = &self.store()[idx];
         C(PathSegment::builder()
-            .ident(self.ident(&msg.name))
+            .ident(self.name(idx))
             .arguments(match self.message_struct_has_lifetime(&msg.args) {
                 false => PathArguments::None,
                 true => PathArguments::AngleBracketed(
@@ -504,18 +568,32 @@ pub trait CodegenInterface<'store> {
         .0
     }
 
-    fn message_impl(&mut self, iface: &Interface, msg: &Message, opcode: u16, direction: Type) -> Result<ItemImpl> {
+    fn message_impl(&mut self, idx: MessageIdx) -> Result<ItemImpl> {
+        let MessageIdx([_proto, _iface, opcode], kind) = idx;
+        let msg = &self.store()[idx];
         Ok(self
-            .message_impl_builder(msg, false)
-            .trait_(Some((None, self.trait_message(iface), d())))
+            .message_impl_builder(idx, false)
+            .trait_(Some((None, self.trait_message(idx.iface()), d())))
             .items(
                 [
-                    impl_item_type("Interface", C(self.ident(&iface.name)).ty().0),
+                    impl_item_type("Interface", C(self.name(idx.iface())).ty().0),
                     impl_item_type(
                         "Signature",
-                        type_tuple(msg.args.iter().map(|arg| self.message_arg_type(arg, true))),
+                        type_tuple(
+                            (0..match idx.1 {
+                                MessageKind::Request => self.request_arg_count(RequestIdx(idx.0)),
+                                MessageKind::Event => self.event_arg_count(EventIdx(idx.0)),
+                            })
+                                .map(|arg| self.message_arg_type(dbg!(idx.arg(arg)), true)),
+                        ),
                     ),
-                    impl_item_type("Direction", direction),
+                    impl_item_type(
+                        "Direction",
+                        match kind {
+                            MessageKind::Request => self.type_dir_request(),
+                            MessageKind::Event => self.type_dir_event(),
+                        },
+                    ),
                     impl_item_const("NAME", type_ref_str(), Literal::string(&msg.name)),
                     impl_item_const(
                         "VERSION",
@@ -525,7 +603,11 @@ pub trait CodegenInterface<'store> {
                     impl_item_const(
                         "OPCODE",
                         C(ident("u16")).ty().0,
-                        Literal::u16_unsuffixed(opcode),
+                        Literal::u16_unsuffixed(
+                            opcode
+                                .try_into()
+                                .expect("there should never be more than u16::MAX + 1 messages"),
+                        ),
                     ),
                     impl_item_const(
                         "CTRL_LEN",
@@ -539,10 +621,11 @@ pub trait CodegenInterface<'store> {
             )
             .0)
     }
-    fn message_impl_encode(&mut self, msg: &Message) -> Result<ItemImpl> {
-        let qself = self.message_impl_self_ty(msg, false);
+    fn message_impl_encode(&mut self, idx: MessageIdx) -> Result<ItemImpl> {
+        let msg = &self.store()[idx];
+        let qself = self.message_impl_self_ty(idx, false);
         Ok(self
-            .message_impl_builder(msg, true)
+            .message_impl_builder(idx, true)
             .trait_(Some((
                 None,
                 self.trait_encode(Type::Path(TypePath {
@@ -560,40 +643,45 @@ pub trait CodegenInterface<'store> {
             )))
             .items(
                 [
-                    impl_item_type("Error", self.type_error(msg)),
+                    impl_item_type("Error", self.type_error(idx)),
                     fn_check_len(self)
                         .block(
                             Block::builder()
                                 .stmts(
                                     [Stmt::Expr(
-                                        msg.args.iter().fold(
-                                            expr_path(path(["BufLen", "default"].map(path_segment)))
-                                                .into_builder()
-                                                .expr_call()
-                                                .0
-                                                .into(),
-                                            |left, arg| {
-                                                left.into_builder()
-                                                    .expr_binary(BinOp::Add(d()))
-                                                    .right(
-                                                        trait_call(
-                                                            "Encode",
-                                                            self.message_arg_type(arg, false),
-                                                            "check_len",
-                                                        )
-                                                        .args(expr_args([segment("self")
-                                                            .into_path()
-                                                            .expr_path()
-                                                            .expr_field()
-                                                            .member(Member::Named(self.ident(&arg.name)))
-                                                            .expr_ref()
-                                                            .into_expr()]))
-                                                        .into_expr_box(),
-                                                    )
+                                        (0..match idx.1 {
+                                            MessageKind::Request => self.request_arg_count(RequestIdx(idx.0)),
+                                            MessageKind::Event => self.event_arg_count(EventIdx(idx.0)),
+                                        })
+                                            .fold(
+                                                expr_path(path(["BufLen", "default"].map(path_segment)))
+                                                    .into_builder()
+                                                    .expr_call()
                                                     .0
-                                                    .into()
-                                            },
-                                        ),
+                                                    .into(),
+                                                |left, arg| {
+                                                    let idx = idx.arg(arg);
+                                                    left.into_builder()
+                                                        .expr_binary(BinOp::Add(d()))
+                                                        .right(
+                                                            trait_call(
+                                                                "Encode",
+                                                                self.message_arg_type(idx, false),
+                                                                "check_len",
+                                                            )
+                                                            .args(expr_args([segment("self")
+                                                                .into_path()
+                                                                .expr_path()
+                                                                .expr_field()
+                                                                .member(Member::Named(self.name(idx)))
+                                                                .expr_ref()
+                                                                .into_expr()]))
+                                                            .into_expr_box(),
+                                                        )
+                                                        .0
+                                                        .into()
+                                                },
+                                            ),
                                         None,
                                     )]
                                     .to_vec(),
@@ -606,16 +694,19 @@ pub trait CodegenInterface<'store> {
                         .block(
                             Block::builder()
                                 .stmts(
-                                    msg.args
-                                        .iter()
+                                    (0..match idx.1 {
+                                        MessageKind::Request => self.request_arg_count(RequestIdx(idx.0)),
+                                        MessageKind::Event => self.event_arg_count(EventIdx(idx.0)),
+                                    })
                                         .map(|arg| {
+                                            let idx = idx.arg(arg);
                                             Stmt::Expr(
-                                                trait_call("Encode", self.message_arg_type(arg, false), "encode")
+                                                trait_call("Encode", self.message_arg_type(idx, false), "encode")
                                                     .args(expr_args([
                                                         expr_ident("self")
                                                             .into_builder()
                                                             .expr_field()
-                                                            .member(Member::Named(self.ident(&arg.name)))
+                                                            .member(Member::Named(self.name(idx)))
                                                             .expr_ref()
                                                             .into_expr(),
                                                         expr_ident("buf"),
@@ -646,9 +737,10 @@ pub trait CodegenInterface<'store> {
             )
             .0)
     }
-    fn message_impl_decode(&mut self, msg: &Message) -> Result<ItemImpl> {
+    fn message_impl_decode(&mut self, idx: MessageIdx) -> Result<ItemImpl> {
+        let msg = &self.store()[idx];
         Ok(self
-            .message_impl_builder(msg, true)
+            .message_impl_builder(idx, true)
             .trait_(Some((
                 None,
                 self.trait_decode(
@@ -674,7 +766,7 @@ pub trait CodegenInterface<'store> {
             )))
             .items(
                 [
-                    impl_item_type("Error", self.type_error(msg)),
+                    impl_item_type("Error", self.type_error(idx)),
                     fn_decode(self, !msg.args.is_empty())
                         .block(
                             Block::builder()
@@ -685,20 +777,26 @@ pub trait CodegenInterface<'store> {
                                             .expr_path()
                                             .expr_call()
                                             .args(
-                                                [segment(self.ident(&msg.name))
+                                                [segment(self.name(idx))
                                                     .into_path()
                                                     .expr_struct()
                                                     .fields(
-                                                        msg.args
-                                                            .iter()
+                                                        (0..match idx.1 {
+                                                            MessageKind::Request => {
+                                                                self.request_arg_count(RequestIdx(idx.0))
+                                                            }
+                                                            MessageKind::Event => self.event_arg_count(EventIdx(idx.0)),
+                                                        })
                                                             .map(|arg| {
+                                                                let idx = idx.arg(arg);
+
                                                                 FieldValue::builder()
-                                                                    .member(Member::Named(self.ident(&arg.name)))
+                                                                    .member(Member::Named(self.name(idx)))
                                                                     .colon_token(Some(d()))
                                                                     .expr(
                                                                         trait_call(
                                                                             "Decode",
-                                                                            self.message_arg_type(arg, false),
+                                                                            self.message_arg_type(idx, false),
                                                                             "decode",
                                                                         )
                                                                         .args(expr_args([expr_ident("buf")]))
@@ -728,32 +826,32 @@ pub trait CodegenInterface<'store> {
             .0)
     }
 
-    fn enum_mod(&mut self, iface: &Interface) -> Result<ItemMod> {
+    fn enum_mod(&mut self, idx: IfaceIdx) -> Result<ItemMod> {
         Ok(ItemMod::builder()
             .vis_pub()
             .ident(ident("enumeration"))
-            .content(Some((d(), self.enum_mod_items(iface)?)))
+            .content(Some((d(), self.enum_mod_items(idx)?)))
             .0)
     }
-    fn enum_mod_items(&mut self, iface: &Interface) -> Result<Vec<Item>> {
-        self.enum_mod_imports(iface)?
+    fn enum_mod_items(&mut self, idx: IfaceIdx) -> Result<Vec<Item>> {
+        self.enum_mod_imports(idx)?
             .into_iter()
             .map(Item::Use)
             .map(Ok)
             .chain(
-                iface
-                    .enums
-                    .iter()
+                (0..self.enum_count(idx))
                     .map(|enum_| {
+                        let idx = idx.enum_(enum_);
+                        let enum_ = &self.store()[idx];
                         Ok([
                             match enum_.bitfield {
-                                false => Item::Enum(self.enum_variant(enum_)?),
-                                true => Item::Macro(self.enum_bitfield(enum_)?),
+                                false => Item::Enum(self.enum_variant(idx)?),
+                                true => Item::Macro(self.enum_bitfield(idx)?),
                             },
                             match enum_.bitfield {
                                 false => Item::Impl(
                                     self.enum_impl_encode(
-                                        enum_,
+                                        idx,
                                         segment("self")
                                             .into_path()
                                             .expr_path()
@@ -764,7 +862,7 @@ pub trait CodegenInterface<'store> {
                                 ),
                                 true => Item::Impl(
                                     self.enum_impl_encode(
-                                        enum_,
+                                        idx,
                                         segment("self")
                                             .into_path()
                                             .expr_path()
@@ -774,19 +872,19 @@ pub trait CodegenInterface<'store> {
                                     )?,
                                 ),
                             },
-                            Item::Impl(self.enum_impl_encode_uint(enum_)?),
+                            Item::Impl(self.enum_impl_encode_uint(idx)?),
                             match enum_.bitfield {
-                                false => Item::Impl(self.enum_variant_impl_decode(enum_)?),
-                                true => Item::Impl(self.enum_bitfield_impl_decode(enum_)?),
+                                false => Item::Impl(self.enum_variant_impl_decode(idx)?),
+                                true => Item::Impl(self.enum_bitfield_impl_decode(idx)?),
                             },
-                            Item::Impl(self.enum_impl_decode_uint(enum_)?),
+                            Item::Impl(self.enum_impl_decode_uint(idx)?),
                         ])
                     })
                     .iter_flat_map(iter_flatten_or_err()),
             )
             .collect::<Result<_>>()
     }
-    fn enum_mod_imports(&mut self, iface: &Interface) -> Result<Option<ItemUse>> {
+    fn enum_mod_imports(&mut self, idx: IfaceIdx) -> Result<Option<ItemUse>> {
         use use_tree::*;
 
         let ecs_compositor_core = || {
@@ -798,10 +896,8 @@ pub trait CodegenInterface<'store> {
                 ),
             )
         };
-        let tree = match (
-            !iface.enums.is_empty(),
-            iface.enums.iter().any(|enum_| enum_.bitfield),
-        ) {
+        let enums = &self.store()[idx].enums;
+        let tree = match (!enums.is_empty(), enums.iter().any(|enum_| enum_.bitfield)) {
             (true, false) => (ecs_compositor_core)(),
             (true, true) => g([
                 //
@@ -813,7 +909,8 @@ pub trait CodegenInterface<'store> {
 
         Ok(Some(ItemUse::builder().tree(tree).0))
     }
-    fn enum_variant(&mut self, enum_: &data::Enum) -> Result<ItemEnum> {
+    fn enum_variant(&mut self, idx: EnumIdx) -> Result<ItemEnum> {
+        let enum_ = &self.store()[idx];
         Ok(ItemEnum::builder()
             .vis_pub()
             .attrs(
@@ -837,31 +934,30 @@ pub trait CodegenInterface<'store> {
                     )
                     .collect::<Result<_>>()?,
             )
-            .ident(self.ident(&enum_.name))
+            .ident(self.name(idx))
             .variants(
-                enum_
-                    .entries
-                    .iter()
-                    .map(|entry| self.enum_variant_entry(entry))
+                (0..self.enum_entry_count(idx))
+                    .map(|entry| self.enum_variant_entry(idx.entry(entry)))
                     .collect::<Result<_>>()?,
             )
             .0)
     }
-    fn enum_variant_entry(&mut self, entry: &Entry) -> Result<Variant> {
+    fn enum_variant_entry(&mut self, idx: EnumEntryIdx) -> Result<Variant> {
+        let entry = &self.store()[idx];
         Ok(Variant::builder()
             .attrs(
                 doc(&entry.summary, &entry.description, AttrStyle::Outer) //
                     .collect::<Result<_>>()?,
             )
-            .ident(self.ident(&entry.name))
+            .ident(self.name(idx))
             .discriminant(Some((d(), C(Literal::u32_suffixed(entry.value)).expr().0)))
             .0)
     }
-    fn enum_impl_encode(&mut self, enum_: &data::Enum, expr: Expr) -> Result<ItemImpl> {
-        let signature = segment(self.ident(&enum_.name)).into_path().type_path().into_type();
+    fn enum_impl_encode(&mut self, idx: EnumIdx, expr: Expr) -> Result<ItemImpl> {
+        let signature = segment(self.name(idx)).into_path().type_path().into_type();
         Ok(ItemImpl::builder()
             .trait_(Some((None, self.trait_encode(signature), d())))
-            .self_ty(segment(self.ident(&enum_.name)).into_path().type_path().into_type_box())
+            .self_ty(segment(self.name(idx)).into_path().type_path().into_type_box())
             .items(
                 [
                     impl_item_type(
@@ -927,8 +1023,8 @@ pub trait CodegenInterface<'store> {
             )
             .0)
     }
-    fn enum_impl_encode_uint(&mut self, enum_: &data::Enum) -> Result<ItemImpl> {
-        let signature = segment(self.ident(&enum_.name)).into_path().type_path().into_type();
+    fn enum_impl_encode_uint(&mut self, idx: EnumIdx) -> Result<ItemImpl> {
+        let signature = segment(self.name(idx)).into_path().type_path().into_type();
         Ok(ItemImpl::builder()
             .trait_(Some((None, self.trait_encode(signature), d())))
             .self_ty(segment("uint").into_path().type_path().into_type_box())
@@ -972,15 +1068,16 @@ pub trait CodegenInterface<'store> {
             )
             .0)
     }
-    fn enum_variant_impl_decode(&mut self, enum_: &data::Enum) -> Result<ItemImpl> {
-        let signature = segment(self.ident(&enum_.name)).into_path().type_path().into_type();
+    fn enum_variant_impl_decode(&mut self, idx: EnumIdx) -> Result<ItemImpl> {
+        let enum_ = &self.store()[idx];
+        let signature = segment(self.name(idx)).into_path().type_path().into_type();
         Ok(ItemImpl::builder()
             .trait_(Some((
                 None,
                 self.trait_decode(Lifetime::builder().ident(ident("_")).0, signature),
                 d(),
             )))
-            .self_ty(segment(self.ident(&enum_.name)).into_path().type_path().into_type_box())
+            .self_ty(segment(self.name(idx)).into_path().type_path().into_type_box())
             .items(
                 [
                     impl_item_type("Error", "Error"),
@@ -1003,10 +1100,10 @@ pub trait CodegenInterface<'store> {
                                             .member(Member::Unnamed(0.into()))
                                             .expr_match()
                                             .arms(
-                                                enum_
-                                                    .entries
-                                                    .iter()
+                                                (0..self.enum_entry_count(idx))
                                                     .map(|entry| {
+                                                        let idx = idx.entry(entry);
+                                                        let entry = &self.store()[idx];
                                                         Arm::builder()
                                                             .pat(
                                                                 PatLit::builder()
@@ -1021,7 +1118,7 @@ pub trait CodegenInterface<'store> {
                                                                     .expr_call()
                                                                     .args(expr_args([path([
                                                                         path_segment("Self"),
-                                                                        path_segment(self.ident(&entry.name)),
+                                                                        path_segment(self.name(idx)),
                                                                     ])
                                                                     .into_builder()
                                                                     .expr_path()
@@ -1089,15 +1186,15 @@ pub trait CodegenInterface<'store> {
             )
             .0)
     }
-    fn enum_bitfield_impl_decode(&mut self, enum_: &data::Enum) -> Result<ItemImpl> {
-        let signature = segment(self.ident(&enum_.name)).into_path().type_path().into_type();
+    fn enum_bitfield_impl_decode(&mut self, idx: EnumIdx) -> Result<ItemImpl> {
+        let signature = segment(self.name(idx)).into_path().type_path().into_type();
         Ok(ItemImpl::builder()
             .trait_(Some((
                 None,
                 self.trait_decode(Lifetime::builder().ident(ident("_")).0, signature),
                 d(),
             )))
-            .self_ty(segment(self.ident(&enum_.name)).into_path().type_path().into_type_box())
+            .self_ty(segment(self.name(idx)).into_path().type_path().into_type_box())
             .items(
                 [
                     impl_item_type("Error", "Error"),
@@ -1144,8 +1241,8 @@ pub trait CodegenInterface<'store> {
             )
             .0)
     }
-    fn enum_impl_decode_uint(&mut self, enum_: &data::Enum) -> Result<ItemImpl> {
-        let signature = segment(self.ident(&enum_.name)).into_path().type_path().into_type();
+    fn enum_impl_decode_uint(&mut self, idx: EnumIdx) -> Result<ItemImpl> {
+        let signature = segment(self.name(idx)).into_path().type_path().into_type();
         Ok(ItemImpl::builder()
             .trait_(Some((
                 None,
@@ -1177,7 +1274,7 @@ pub trait CodegenInterface<'store> {
             )
             .0)
     }
-    fn enum_bitfield(&mut self, enum_: &data::Enum) -> Result<ItemMacro> {
+    fn enum_bitfield(&mut self, idx: EnumIdx) -> Result<ItemMacro> {
         Ok(segment("bitflags") //
             .into_path()
             .macro_call()
@@ -1199,15 +1296,17 @@ pub trait CodegenInterface<'store> {
                     tokens.extend([
                         TokenTree::Ident(ident("pub")),
                         TokenTree::Ident(ident("struct")),
-                        TokenTree::Ident(self.ident(&enum_.name)),
+                        TokenTree::Ident(self.name(idx)),
                         TokenTree::Punct(Punct::new(':', Spacing::Alone)),
                         TokenTree::Ident(ident("u32")),
                         TokenTree::Group(Group::new(Delimiter::Brace, {
                             let mut stream = TokenStream::new();
-                            stream.extend(enum_.entries.iter().flat_map(|entry| {
+                            stream.extend((0..self.enum_entry_count(idx)).flat_map(|entry| {
+                                let idx = idx.entry(entry);
+                                let entry = &self.store()[idx];
                                 [
                                     TokenTree::Ident(ident("const")),
-                                    TokenTree::Ident(self.ident(&entry.name)),
+                                    TokenTree::Ident(self.name(idx)),
                                     TokenTree::Punct(Punct::new('=', Spacing::Alone)),
                                     TokenTree::Literal(Literal::u32_unsuffixed(entry.value)),
                                     TokenTree::Punct(Punct::new(';', Spacing::Alone)),
@@ -1222,6 +1321,20 @@ pub trait CodegenInterface<'store> {
             })
             .macro_item()
             .0)
+    }
+
+    fn name(&mut self, idx: impl Into<Idx>) -> Ident {
+        let store = self.store();
+        match idx.into() {
+            Idx::Proto(idx) => self.ident(&store[idx].name),
+            Idx::Iface(idx) => self.ident(&store[idx].name),
+            Idx::Request(idx) => self.ident(&store[idx].name),
+            Idx::RequestArg(idx) => self.ident(&store[idx].name),
+            Idx::Event(idx) => self.ident(&store[idx].name),
+            Idx::EventArg(idx) => self.ident(&store[idx].name),
+            Idx::Enum(idx) => self.ident(&store[idx].name),
+            Idx::EnumEntry(idx) => self.ident(&store[idx].name),
+        }
     }
 
     fn ident(&mut self, name: &str) -> Ident {
@@ -1247,13 +1360,13 @@ pub trait CodegenInterface<'store> {
         typ_name(name)
     }
 
-    fn trait_interface(&mut self, _iface: &Interface) -> Path {
+    fn trait_interface(&mut self, _idx: IfaceIdx) -> Path {
         ident("Interface").into()
     }
-    fn trait_interface_error(&mut self, _iface: &Interface) -> Path {
+    fn trait_interface_error(&mut self, _idx: IfaceIdx) -> Path {
         ident("InterfaceError").into()
     }
-    fn trait_message(&mut self, _iface: &Interface) -> Path {
+    fn trait_message(&mut self, _idx: IfaceIdx) -> Path {
         ident("Message").into()
     }
     fn trait_encode(&mut self, signature: Type) -> Path {
@@ -1287,13 +1400,13 @@ pub trait CodegenInterface<'store> {
         .into()
     }
 
-    fn type_interface(&mut self, iface: &Interface) -> Type {
-        C(ident(&iface.name)).ty().0
+    fn type_interface(&mut self, idx: IfaceIdx) -> Type {
+        C(self.name(idx)).ty().0
     }
     fn type_buflen(&mut self) -> Type {
         C(ident("BufLen")).ty().0
     }
-    fn type_error(&mut self, _msg: &Message) -> Type {
+    fn type_error(&mut self, _idx: MessageIdx) -> Type {
         C(ident("Error")).ty().0
     }
     fn type_dir_request(&mut self) -> Type {

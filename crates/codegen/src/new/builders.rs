@@ -1,6 +1,6 @@
 use crate::new::{
     C, d, ident,
-    v::{expr_path, path, path_segment, segment},
+    v::{expr_path, path, path_segment},
 };
 use proc_macro2::{Literal, Span, TokenStream};
 use syn::{
@@ -10,8 +10,7 @@ use syn::{
     ImplItemConst, ImplItemFn, ImplItemType, Item, ItemEnum, ItemImpl, ItemMacro, ItemMod, ItemStruct, ItemUse,
     Lifetime, LifetimeParam, Lit, LitStr, Macro, MacroDelimiter, Member, Meta, MetaList, Pat, PatIdent, PatLit,
     PatMacro, PatReference, PatType, Path, PathArguments, PathSegment, QSelf, Receiver, ReturnType, Signature, Stmt,
-    Token, Type, TypeArray, TypeBareFn, TypeGroup, TypeImplTrait, TypeInfer, TypeMacro, TypeParen, TypePath, TypePtr,
-    TypeReference, TypeSlice, TypeTraitObject, TypeTuple, UnOp, UseGroup, UseTree, Variadic, Variant, Visibility,
+    Token, Type, TypeInfer, TypePath, TypeReference, TypeTuple, UnOp, UseGroup, UseTree, Variadic, Variant, Visibility,
     WhereClause, punctuated::Punctuated,
 };
 

@@ -9,6 +9,8 @@ use quote::ToTokens;
 use std::path::Path;
 use wayland_scanner_lib::protocol as data;
 
+pub mod index;
+
 #[derive(Default)]
 pub struct Protocols {
     pub protocols: Vec<data::Protocol>,
