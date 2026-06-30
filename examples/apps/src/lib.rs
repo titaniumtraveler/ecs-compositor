@@ -6,7 +6,7 @@ pub mod protocols;
 
 pub fn setup_tracing() {
     tracing_subscriber::registry()
-        .with(console_subscriber::spawn())
+        // .with(console_subscriber::spawn())
         .with(
             tracing_subscriber::fmt::layer()
                 .with_ansi(true)

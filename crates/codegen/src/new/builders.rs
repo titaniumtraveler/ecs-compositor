@@ -178,6 +178,11 @@ builder! {
     apostrophe: Span  = Span::call_site(),
     ident:      Ident = missing(),
 }
+impl LifetimeBuilder {
+    pub fn into_generic(self) -> GenericArgument {
+        GenericArgument::Lifetime(self.0)
+    }
+}
 
 builder! {
     TypeTuple: TypeTupleBuilder;

@@ -12,8 +12,6 @@ bitfield = "0.19.4"
 bitflags = "2.10.0"
 bitvec = "1.0.1"
 bstr = "1.12.0"
-ecs-compositor-core.workspace = true
-ecs-compositor-message = { version = "0.1.0", path = "../message" }
 futures.workspace = true
 heapless = "0.9.1"
 libc = { version = "0.2.175", features = ["extra_traits"] }
@@ -21,8 +19,10 @@ phasesync.workspace = true
 tokio = { workspace = true, features = ["full"] }
 tracing = { version = "0.1.41", features = ["async-await"] }
 
-[dev-dependencies]
+ecs-compositor-core.workspace = true
+ecs-compositor-message = { version = "0.1.0", path = "../message" }
 ecs-helpers.workspace = true
+anyhow = "1.0.103"
 
 [build-dependencies]
 ecs-compositor-codegen.workspace = true

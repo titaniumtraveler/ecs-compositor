@@ -64,7 +64,7 @@ impl RecvState {
         &mut self,
         sock: Pin<&mut impl AsyncRecv>,
         buf: &'buf RecvBuf,
-        callback: &mut impl Callback,
+        callback: &mut impl RecvCallback,
         cx: &mut Context<'_>,
     ) -> Poll<(
         Option<RecvHandle<'buf>>,
@@ -191,7 +191,7 @@ impl RecvState {
         bufs: &mut Bufs,
 
         handle: &mut BufSpan,
-        callback: &mut impl Callback,
+        callback: &mut impl RecvCallback,
     ) -> io::Result<()> {
         loop {
             {
@@ -210,13 +210,13 @@ impl RecvState {
                 unsafe { message_header::read(&mut data.cast_const(), &mut ctrl.cast_const())? }
             };
 
-            if !callback.should_include(hdr) {
+            let Some(info) = callback.should_include(hdr) else {
                 trace!("stopped by callback");
                 return Ok(());
-            }
+            };
 
             let data_len = hdr.datalen as usize;
-            let ctrl_len = callback.fd_count(hdr);
+            let ctrl_len = info.fd_count;
 
             {
                 let Some((mut data, ctrl)) = bufs.read_slices(buf, data_len, ctrl_len, true) else {
@@ -228,6 +228,8 @@ impl RecvState {
                     data.split_at(message_header::DATA_LEN as _);
                 }
 
+                assert!(data.cast::<u32>().is_aligned());
+                assert!(ctrl.cast::<RawFd>().is_aligned());
                 if !callback.should_include_post(hdr, Buf { data, ctrl }) {
                     trace!("stopped by callback after reading");
                     return Ok(());
@@ -293,7 +295,7 @@ impl RecvState {
         buf: &'buf RecvBuf,
         bufs: &mut Bufs,
         handle: BufSpan,
-        callback: &mut impl Callback,
+        callback: &mut impl RecvCallback,
     ) -> Option<RecvHandle<'buf>> {
         info!(?bufs.slots.start, ?bufs.slots.end, "RecvState::alloc_handle()");
         if handle.data_len == 0 && handle.ctrl_len == 0 {
@@ -301,7 +303,6 @@ impl RecvState {
         }
 
         let slot_count = callback.slot_count(handle.count.max(1));
-        callback.finish();
         let (from, upto) = {
             let Range { start, end } = &mut bufs.slots;
             let allocated_slots = *start + WrappingUsize::new(slot_count - 1);
@@ -429,12 +430,13 @@ impl Bufs {
     }
 }
 
-pub trait Callback {
-    fn fd_count(&mut self, hdr: message_header) -> usize;
-    fn should_include(&mut self, hdr: message_header) -> bool;
+pub struct MessageInfo {
+    pub fd_count: usize,
+}
+pub trait RecvCallback {
+    fn should_include(&mut self, hdr: message_header) -> Option<MessageInfo>;
     fn should_include_post(&mut self, _hdr: message_header, _buf: Buf) -> bool {
         true
     }
     fn slot_count(&mut self, count: usize) -> usize;
-    fn finish(&mut self) {}
 }

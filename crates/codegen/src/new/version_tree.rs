@@ -41,6 +41,7 @@ pub fn main(mut w: impl io::Write, store: &ProtocolStore) -> io::Result<()> {
         kind: Kind::Request,
     });
     indent.enter(&mut w, "fork")?;
+    #[allow(clippy::while_let_loop)]
     'stack: loop {
         let Some(mut item) = stack.pop() else {
             break;

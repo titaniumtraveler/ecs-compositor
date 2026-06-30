@@ -166,6 +166,8 @@ pub trait CodegenInterface<'store> {
                 Item::Use(self.interface_imports(idx)?),
                 Item::Struct(self.interface_struct(idx)?),
                 Item::Impl(self.interface_impl(idx)?),
+                Item::Impl(self.interface_impl_opcode_list(idx, MessageKind::Request)?),
+                Item::Impl(self.interface_impl_opcode_list(idx, MessageKind::Event)?),
             ])
             .chain(
                 match self.store()[idx].enums.iter().any(|enum_| enum_.name == "error") {
@@ -185,8 +187,8 @@ pub trait CodegenInterface<'store> {
         use use_tree::*;
 
         let imports = match self.store()[idx].enums.iter().any(|enum_| enum_.name == "error") {
-            true => g([n("Interface"), n("InterfaceError")]),
-            false => n("Interface"),
+            true => g(["Request", "Event", "Interface", "InterfaceError", "Opcodes"].map(n)),
+            false => g(["Request", "Event", "Interface", "Opcodes"].map(n)),
         };
         Ok(ItemUse::builder().tree(p("ecs_compositor_core", p("new", imports))).0)
     }
@@ -202,7 +204,7 @@ pub trait CodegenInterface<'store> {
                                 [ident("non_camel_case_types").to_token_stream()],
                                 AttrStyle::Outer,
                             ),
-                            attr_derive_iter(["Clone", "Copy"]),
+                            attr_derive_iter(["Debug", "Clone", "Copy"]),
                         ]
                         .into_iter()
                         .map(Ok),
@@ -233,6 +235,72 @@ pub trait CodegenInterface<'store> {
                                 ExprPath::builder().path(self.name(idx).into()).0,
                             ))
                             .0,
+                    ),
+                ]
+                .to_vec(),
+            )
+            .0)
+    }
+    fn interface_impl_opcode_list(&mut self, idx: IfaceIdx, kind: MessageKind) -> Result<ItemImpl> {
+        let message_count = match kind {
+            MessageKind::Request => self.request_count(idx),
+            MessageKind::Event => self.event_count(idx),
+        };
+        Ok(ItemImpl::builder()
+            .trait_(Some((None, self.trait_opcodes(kind), d())))
+            .self_ty(C(self.name(idx)).ty().0.into())
+            .items(
+                [
+                    impl_item_const(
+                        "COUNT",
+                        C(ident("u16")).ty().0,
+                        Literal::u16_unsuffixed(message_count as _),
+                    ),
+                    impl_item_type(
+                        "List",
+                        TypeTuple::builder()
+                            .elems(
+                                (0..message_count)
+                                    .map(|message| {
+                                        let idx = idx.message(message, kind);
+
+                                        path([
+                                            match kind {
+                                                MessageKind::Request => path_segment("request"),
+                                                MessageKind::Event => path_segment("event"),
+                                            },
+                                            {
+                                                let name = self.name(idx);
+                                                PathSegment::builder()
+                                                    .ident(name.into_ident())
+                                                    .arguments(PathArguments::AngleBracketed(
+                                                        AngleBracketedGenericArguments::builder()
+                                                            .args(
+                                                                match self.message_struct_has_lifetime(
+                                                                    &self.store()[idx].args,
+                                                                ) {
+                                                                    true => Some(
+                                                                        Lifetime::builder()
+                                                                            .ident(ident("static"))
+                                                                            .into_generic(),
+                                                                    ),
+                                                                    false => None,
+                                                                }
+                                                                .into_iter()
+                                                                .collect::<Punctuated<GenericArgument, _>>(),
+                                                            )
+                                                            .0,
+                                                    ))
+                                                    .0
+                                            },
+                                        ])
+                                        .into_builder()
+                                        .type_path()
+                                        .into_type()
+                                    })
+                                    .collect(),
+                            )
+                            .into_type(),
                     ),
                 ]
                 .to_vec(),
@@ -357,11 +425,14 @@ pub trait CodegenInterface<'store> {
             .attrs(
                 doc(&None, &msg.description, AttrStyle::Outer)
                     .chain(
-                        [attr_list(
-                            ident("allow").into(),
-                            [ident("nonstandard_style").to_token_stream()],
-                            AttrStyle::Outer,
-                        )]
+                        [
+                            attr_list(
+                                ident("allow").into(),
+                                [ident("nonstandard_style").to_token_stream()],
+                                AttrStyle::Outer,
+                            ),
+                            attr_derive_iter(["Debug"]),
+                        ]
                         .map(Ok),
                     )
                     .collect::<Result<_>>()?,
@@ -922,7 +993,7 @@ pub trait CodegenInterface<'store> {
                                 [ident("non_camel_case_types").to_token_stream()],
                                 AttrStyle::Outer,
                             ),
-                            attr_derive_iter(["Clone", "Copy"]),
+                            attr_derive_iter(["Debug", "Clone", "Copy"]),
                             attr_list(
                                 ident("repr").into(),
                                 [ident("u32").into_token_stream()],
@@ -1291,7 +1362,7 @@ pub trait CodegenInterface<'store> {
                         AttrStyle::Outer,
                     )
                     .to_tokens(tokens);
-                    attr_derive_iter(["Clone", "Copy"]).to_tokens(tokens);
+                    attr_derive_iter(["Debug", "Clone", "Copy"]).to_tokens(tokens);
 
                     tokens.extend([
                         TokenTree::Ident(ident("pub")),
@@ -1368,6 +1439,24 @@ pub trait CodegenInterface<'store> {
     }
     fn trait_message(&mut self, _idx: IfaceIdx) -> Path {
         ident("Message").into()
+    }
+    fn trait_opcodes(&mut self, kind: MessageKind) -> Path {
+        PathSegment {
+            ident: ident("Opcodes"),
+            arguments: PathArguments::AngleBracketed(
+                AngleBracketedGenericArguments::builder() //
+                    .args(
+                        [GenericArgument::Type(match kind {
+                            MessageKind::Request => self.type_dir_request(),
+                            MessageKind::Event => self.type_dir_event(),
+                        })]
+                        .into_iter()
+                        .collect(),
+                    )
+                    .0,
+            ),
+        }
+        .into()
     }
     fn trait_encode(&mut self, signature: Type) -> Path {
         PathSegment {

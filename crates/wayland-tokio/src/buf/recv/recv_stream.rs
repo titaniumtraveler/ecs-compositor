@@ -3,17 +3,10 @@ use crate::buf::recv::{
     recv_handle::{Buf, Cursor, Offset},
 };
 use ecs_compositor_core::{Interface, Message, message_header, object};
-use std::marker::PhantomData;
+use std::{convert::Infallible, marker::PhantomData};
 
 pub mod prelude {
-    pub use super::{
-        Interface1, Interface2, Interface3, Interface4, Interface5, Interface6, Interface7, Interface8, Interface9,
-        Interface10, Interface11, Interface12, Interface13, Interface14, Interface15, Interface16,
-    };
-    pub use super::{
-        Opcode1, Opcode2, Opcode3, Opcode4, Opcode5, Opcode6, Opcode7, Opcode8, Opcode9, Opcode10, Opcode11, Opcode12,
-        Opcode13, Opcode14, Opcode15, Opcode16,
-    };
+    pub use super::{Iface, Opcode};
 }
 
 pub fn receive_stream<'buf, 'a, S: SelectList>(
@@ -215,18 +208,128 @@ macro_rules! all_the_tuples {
         }
     };
 }
+
+macro_rules! list {
+    ($name:ident <
+        $t01:tt
+        $(,)?
+    >) => { $name<$t01, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, > };
+    ($name:ident <
+        $t01:tt, $t02:tt
+        $(,)?
+    >) => { $name<$t01, $t02, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, > };
+    ($name:ident <
+        $t01:tt, $t02:tt, $t03:tt
+        $(,)?
+    >) => { $name<$t01, $t02, $t03, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, > };
+    ($name:ident <
+        $t01:tt, $t02:tt, $t03:tt, $t04:tt
+        $(,)?
+    >) => { $name<$t01, $t02, $t03, $t04, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, > };
+    ($name:ident <
+        $t01:tt, $t02:tt, $t03:tt, $t04:tt,
+        $t05:tt
+        $(,)?
+    >) => { $name<$t01, $t02, $t03, $t04, $t05, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, > };
+    ($name:ident <
+        $t01:tt, $t02:tt, $t03:tt, $t04:tt,
+        $t05:tt, $t06:tt
+        $(,)?
+    >) => { $name<$t01, $t02, $t03, $t04, $t05, $t06, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, > };
+    ($name:ident <
+        $t01:tt, $t02:tt, $t03:tt, $t04:tt,
+        $t05:tt, $t06:tt, $t07:tt
+        $(,)?
+    >) => { $name<$t01, $t02, $t03, $t04, $t05, $t06, $t07, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, > };
+    ($name:ident <
+        $t01:tt, $t02:tt, $t03:tt, $t04:tt,
+        $t05:tt, $t06:tt, $t07:tt, $t08:tt
+        $(,)?
+    >) => { $name<$t01, $t02, $t03, $t04, $t05, $t06, $t07, $t08, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, > };
+    ($name:ident <
+        $t01:tt, $t02:tt, $t03:tt, $t04:tt,
+        $t05:tt, $t06:tt, $t07:tt, $t08:tt,
+        $t09:tt
+        $(,)?
+    >) => { $name<$t01, $t02, $t03, $t04, $t05, $t06, $t07, $t08, $t09, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, > };
+    ($name:ident <
+        $t01:tt, $t02:tt, $t03:tt, $t04:tt,
+        $t05:tt, $t06:tt, $t07:tt, $t08:tt,
+        $t09:tt, $t10:tt
+        $(,)?
+    >) => { $name<$t01, $t02, $t03, $t04, $t05, $t06, $t07, $t08, $t09, $t10, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, > };
+    ($name:ident <
+        $t01:tt, $t02:tt, $t03:tt, $t04:tt,
+        $t05:tt, $t06:tt, $t07:tt, $t08:tt,
+        $t09:tt, $t10:tt, $t11:tt
+        $(,)?
+    >) => { $name<$t01, $t02, $t03, $t04, $t05, $t06, $t07, $t08, $t09, $t10, $t11, Infallible, Infallible, Infallible, Infallible, Infallible, > };
+    ($name:ident <
+        $t01:tt, $t02:tt, $t03:tt, $t04:tt,
+        $t05:tt, $t06:tt, $t07:tt, $t08:tt,
+        $t09:tt, $t10:tt, $t11:tt, $t12:tt
+        $(,)?
+    >) => { $name<$t01, $t02, $t03, $t04, $t05, $t06, $t07, $t08, $t09, $t10, $t11, $t12, Infallible, Infallible, Infallible, Infallible, > };
+    ($name:ident <
+        $t01:tt, $t02:tt, $t03:tt, $t04:tt,
+        $t05:tt, $t06:tt, $t07:tt, $t08:tt,
+        $t09:tt, $t10:tt, $t11:tt, $t12:tt,
+        $t13:tt
+        $(,)?
+    >) => { $name<$t01, $t02, $t03, $t04, $t05, $t06, $t07, $t08, $t09, $t10, $t11, $t12, $t13, Infallible, Infallible, Infallible, > };
+    ($name:ident <
+        $t01:tt, $t02:tt, $t03:tt, $t04:tt,
+        $t05:tt, $t06:tt, $t07:tt, $t08:tt,
+        $t09:tt, $t10:tt, $t11:tt, $t12:tt,
+        $t13:tt, $t14:tt
+        $(,)?
+    >) => { $name<$t01, $t02, $t03, $t04, $t05, $t06, $t07, $t08, $t09, $t10, $t11, $t12, $t13, $t14, Infallible, Infallible, > };
+    ($name:ident <
+        $t01:tt, $t02:tt, $t03:tt, $t04:tt,
+        $t05:tt, $t06:tt, $t07:tt, $t08:tt,
+        $t09:tt, $t10:tt, $t11:tt, $t12:tt,
+        $t13:tt, $t14:tt, $t15:tt
+        $(,)?
+    >) => { $name<$t01, $t02, $t03, $t04, $t05, $t06, $t07, $t08, $t09, $t10, $t11, $t12, $t13, $t14, $t15, Infallible, > };
+    ($name:ident <
+        $t01:tt, $t02:tt, $t03:tt, $t04:tt,
+        $t05:tt, $t06:tt, $t07:tt, $t08:tt,
+        $t09:tt, $t10:tt, $t11:tt, $t12:tt,
+        $t13:tt, $t14:tt, $t15:tt, $t16:tt
+        $(,)?
+    >) => { $name<$t01, $t02, $t03, $t04, $t05, $t06, $t07, $t08, $t09, $t10, $t11, $t12, $t13, $t14, $t15, $t16, > };
+}
+
+pub(crate) use list;
+
+pub enum Opcode<T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13, T14, T15, T16> {
+    O01(T1),
+    O02(T2),
+    O03(T3),
+    O04(T4),
+    O05(T5),
+    O06(T6),
+    O07(T7),
+    O08(T8),
+    O09(T9),
+    O10(T10),
+    O11(T11),
+    O12(T12),
+    O13(T13),
+    O14(T14),
+    O15(T15),
+    O16(T16),
+}
+
 #[rustfmt::skip]
 macro_rules! ignore { ($ident:ident) => { () }; }
 macro_rules! impl_opcode {
     (($max:expr, $list:ident): $(($idx:expr, $name:ident $($tt:tt)*)),+,) => {
-        pub enum $list<$($name,)+> {
-          $( $name($name), )+
-        }
-
         impl<'a, $($name: Message<'a>,)+> OpcodeList for ($($name,)+)
         {
-          type Index = $list<$(ignore!($name),)+>;
-          type Output = $list<$($name,)+>;
+          #[allow(unused_parens)]
+          type Index  = list!($list <$((ignore!($name)),)+>);
+          type Output = list!($list <$($name,)+>);
           fn fd_count(hdr: message_header) -> Option<(usize,Self::Index)> {
               $( const $name: usize = $idx;)+
               match [$(<$name>::OP,)+].into_iter().position(|val| val == hdr.opcode)? {
@@ -255,28 +358,46 @@ macro_rules! impl_opcode {
 all_the_tuples! {
     impl_opcode for
     (
-         Opcode1,  Opcode2,  Opcode3,  Opcode4,
-         Opcode5,  Opcode6,  Opcode7,  Opcode8,
-         Opcode9, Opcode10, Opcode11, Opcode12,
-        Opcode13, Opcode14, Opcode15, Opcode16,
+         Opcode,  Opcode,  Opcode,  Opcode,
+         Opcode,  Opcode,  Opcode,  Opcode,
+         Opcode,  Opcode,  Opcode,  Opcode,
+         Opcode,  Opcode,  Opcode,  Opcode,
     )
     (
-          O1,  O2,  O3,   O4,
-          O5,  O6,  O7,   O8,
-          O9, O10, O11,  O12,
+         O01, O02, O03,  O04,
+         O05, O06, O07,  O08,
+         O09, O10, O11,  O12,
          O13, O14, O15,  O16,
     )
     { (Message<'a>) } { (Message<'a, Opcode = O1::Opcode>) }
 }
 
+pub enum Iface<T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13, T14, T15, T16> {
+    I01(T1),
+    I02(T2),
+    I03(T3),
+    I04(T4),
+    I05(T5),
+    I06(T6),
+    I07(T7),
+    I08(T8),
+    I09(T9),
+    I10(T10),
+    I11(T11),
+    I12(T12),
+    I13(T13),
+    I14(T14),
+    I15(T15),
+    I16(T16),
+}
+
 macro_rules! impl_interface {
     (($max:expr, $list:ident): $(($idx:tt, $name:ident)),+,) => {
-        pub enum $list<$($name,)+> {
-            $($name($name),)+
-        }
         impl<$($name: Select,)+> SelectList for ($($name,)+) {
-            type Index = $list<$(<$name::Opcodes as OpcodeList>::Index,)+>;
-            type Output = $list<$(<$name::Opcodes as OpcodeList>::Output,)+>;
+            #[allow(unused_parens)]
+            type Index  = list!($list<$((<$name::Opcodes as OpcodeList>::Index ),)+>);
+            #[allow(unused_parens)]
+            type Output = list!($list<$((<$name::Opcodes as OpcodeList>::Output),)+>);
             fn hdr_fdcount(&self, hdr: message_header) -> Option<(usize, Self::Index)> {
                 fn check_object<S, Index>(
                     fd_count: &mut Option<(usize, Index)>,
@@ -319,15 +440,15 @@ macro_rules! impl_interface {
 all_the_tuples! {
     impl_interface for
     (
-         Interface1,  Interface2,  Interface3,  Interface4,
-         Interface5,  Interface6,  Interface7,  Interface8,
-         Interface9, Interface10, Interface11, Interface12,
-        Interface13, Interface14, Interface15, Interface16,
+         Iface, Iface, Iface, Iface,
+         Iface, Iface, Iface, Iface,
+         Iface, Iface, Iface, Iface,
+         Iface, Iface, Iface, Iface,
     )
     (
-          I1,  I2,  I3,   I4,
-          I5,  I6,  I7,   I8,
-          I9, I10, I11,  I12,
+         I01, I02, I03,  I04,
+         I05, I06, I07,  I08,
+         I09, I10, I11,  I12,
          I13, I14, I15,  I16,
     )
     {} {}

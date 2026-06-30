@@ -142,7 +142,7 @@ impl<T> RawSliceExt for *mut [T] {
             let slice = self.split_at(LEN)?;
             debug_assert_eq!(slice.len(), LEN);
 
-            Some(self.start().cast())
+            Some(slice.cast())
         }
     }
 }

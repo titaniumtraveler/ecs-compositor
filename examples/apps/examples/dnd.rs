@@ -2,7 +2,7 @@ use apps::{
     bind::bind,
     protocols::{
         wayland::{
-            wl_buffer, wl_compositor, wl_data_device_manager, wl_display,
+            wl_buffer, wl_compositor, wl_data_device_manager, wl_display, wl_output,
             wl_registry::{self, event::global},
             wl_seat,
             wl_shm::{self, enumeration::format},
@@ -18,9 +18,17 @@ use ecs_compositor_tokio::{
     new_id,
 };
 use itertools::Itertools;
-use libc::{MAP_SHARED, MFD_CLOEXEC, PROT_READ, PROT_WRITE};
+use libc::{MADV_POPULATE_READ, MAP_ANON, MAP_FILE, MAP_SHARED, MFD_CLOEXEC, PROT_READ, PROT_WRITE};
 // use libc::copy_file_range;
-use std::{convert::Infallible, fs::File, io, os::fd::RawFd, ptr, sync::Arc, time::Duration};
+use std::{
+    convert::Infallible,
+    fs::File,
+    io,
+    os::fd::{AsRawFd, IntoRawFd, RawFd},
+    ptr,
+    sync::Arc,
+    time::Duration,
+};
 use tracing::{debug, error, info, instrument, trace};
 
 fn main() {
@@ -90,13 +98,7 @@ async fn wayland_client(_data: &[(String, File)]) -> io::Result<()> {
 
     impl Default for Globals<Option<uint>> {
         fn default() -> Self {
-            Self {
-                seat: None,
-                data_device_manager: None,
-                compositor: None,
-                layer_shell: None,
-                wl_shm: None,
-            }
+            Self { seat: None, data_device_manager: None, compositor: None, layer_shell: None, wl_shm: None }
         }
     }
 
@@ -131,13 +133,7 @@ async fn wayland_client(_data: &[(String, File)]) -> io::Result<()> {
                 wl_shm: Some(wl_shm),
             } = globals
             {
-                break Globals::<uint> {
-                    seat,
-                    data_device_manager,
-                    compositor,
-                    layer_shell,
-                    wl_shm,
-                };
+                break Globals::<uint> { seat, data_device_manager, compositor, layer_shell, wl_shm };
             }
 
             let event = registry.recv().await?;
@@ -145,16 +141,13 @@ async fn wayland_client(_data: &[(String, File)]) -> io::Result<()> {
                 wl_registry::event::Opcodes::global => {
                     let global: global = event.decode_msg().ok().unwrap();
                     use {
-                        wl_compositor::wl_compositor,
-                        wl_data_device_manager::wl_data_device_manager, wl_seat::wl_seat,
+                        wl_compositor::wl_compositor, wl_data_device_manager::wl_data_device_manager, wl_seat::wl_seat,
                         wl_shm::wl_shm, zwlr_layer_shell_v1::zwlr_layer_shell_v1,
                     };
 
                     match global.interface.as_utf8().map_err(io::Error::other)? {
                         wl_seat::NAME => global.bind(&mut globals.seat),
-                        wl_data_device_manager::NAME => {
-                            global.bind(&mut globals.data_device_manager)
-                        }
+                        wl_data_device_manager::NAME => global.bind(&mut globals.data_device_manager),
                         wl_compositor::NAME => global.bind(&mut globals.compositor),
                         zwlr_layer_shell_v1::NAME => global.bind(&mut globals.layer_shell),
                         wl_shm::NAME => global.bind(&mut globals.wl_shm),
@@ -171,8 +164,7 @@ async fn wayland_client(_data: &[(String, File)]) -> io::Result<()> {
     {
         use {
             wl_compositor::request as wl_compositor, wl_surface::request as wl_surface,
-            zwlr_layer_shell_v1::request as wlr_layer_shell,
-            zwlr_layer_surface_v1::enumeration::anchor,
+            zwlr_layer_shell_v1::request as wlr_layer_shell, zwlr_layer_surface_v1::enumeration::anchor,
             zwlr_layer_surface_v1::request as wlr_layer_surface,
         };
 
@@ -198,6 +190,13 @@ async fn wayland_client(_data: &[(String, File)]) -> io::Result<()> {
             })
             .await?;
 
+        let region;
+        compositor
+            .send(&wl_compositor::create_region { id: new_id!(conn, region) })
+            .await?;
+        surface
+            .send(&wl_surface::set_input_region { region: Some(region.id()) })
+            .await?;
         layer_surface
             .send(&wlr_layer_surface::set_anchor {
                 anchor: (anchor::top | anchor::left | anchor::bottom | anchor::right).to_uint(),
@@ -206,8 +205,7 @@ async fn wayland_client(_data: &[(String, File)]) -> io::Result<()> {
 
         layer_surface
             .send(&wlr_layer_surface::set_keyboard_interactivity {
-                keyboard_interactivity:
-                    zwlr_layer_surface_v1::enumeration::keyboard_interactivity::exclusive.to_uint(),
+                keyboard_interactivity: zwlr_layer_surface_v1::enumeration::keyboard_interactivity::none.to_uint(),
             })
             .await?;
 
@@ -230,13 +228,16 @@ async fn wayland_client(_data: &[(String, File)]) -> io::Result<()> {
             }
         };
 
-        let buf = memfd_buffer::new(
-            &conn,
-            &wl_shm,
-            BufSize { width: configure.width.0, height: configure.height.0, scale: 2 },
-        )
-        .await?;
-        buf.render_to_fd(0x80_ff_00_00)?;
+        let width: u32 = std::env::var("WIDTH")
+            .map_err(io::Error::other)?
+            .parse()
+            .map_err(io::Error::other)?;
+        let height: u32 = std::env::var("HEIGHT")
+            .map_err(io::Error::other)?
+            .parse()
+            .map_err(io::Error::other)?;
+        let buf = memfd_buffer::new(&conn, &wl_shm, BufSize { width, height, scale: 1 }).await?;
+        buf.render_to_fd(0x40_ff_00_00)?;
         let h6 = spawn(handle_wl_buffer(buf.buffer.clone()), "wl_buffer");
         info!(size = ?buf.size, "buffer");
 
@@ -251,6 +252,15 @@ async fn wayland_client(_data: &[(String, File)]) -> io::Result<()> {
                 height: int(buf.size.actual_height()),
             })
             .await?;
+
+        fn t(uint(val): uint) -> int {
+            int(i32::from_be_bytes(val.to_be_bytes()))
+        }
+        surface
+            .send(&wl_surface::set_buffer_transform {
+                transform: t(wl_output::enumeration::transform::flipped_180.to_uint()),
+            })
+            .await?;
         layer_surface
             .send(&wlr_layer_surface::ack_configure { serial: configure.serial })
             .await?;
@@ -260,7 +270,7 @@ async fn wayland_client(_data: &[(String, File)]) -> io::Result<()> {
 
         error!("todo");
 
-        tokio::try_join!(h1, h2, h3, h4, h5, h6, timeout(Duration::from_secs(5))).map(|_| ())
+        tokio::try_join!(h1, h2, h3, h4, h5, h6, timeout(Duration::MAX)).map(|_| ())
     }
 }
 
@@ -381,8 +391,7 @@ async fn handle_wl_shm<Conn: ClientHandle>(wl_shm: Object<Conn, wl_shm::wl_shm>)
             match event.decode_opcode() {
                 format => {
                     let event = event.decode_msg::<wl_shm::event::format>().ok().unwrap();
-                    let pixel_format =
-                        wl_shm::enumeration::format::from_u32(event.format.0).unwrap();
+                    let pixel_format = wl_shm::enumeration::format::from_u32(event.format.0).unwrap();
                     info!(pixel_format = ?pixel_format, %event);
                 }
             }
@@ -426,11 +435,7 @@ impl BufSize {
 }
 
 impl<Conn: ClientHandle> memfd_buffer<Conn> {
-    async fn new(
-        conn: &Conn,
-        wl_shm: &Object<Conn, wl_shm::wl_shm>,
-        size: BufSize,
-    ) -> io::Result<memfd_buffer<Conn>> {
+    async fn new(conn: &Conn, wl_shm: &Object<Conn, wl_shm::wl_shm>, size: BufSize) -> io::Result<memfd_buffer<Conn>> {
         use {wl_shm::request as wl_shm, wl_shm_pool::request as wl_shm_pool};
 
         let fd = unsafe {
@@ -460,6 +465,7 @@ impl<Conn: ClientHandle> memfd_buffer<Conn> {
             height: int(size.actual_height()),
             stride: int(size.actual_width() * (size_of::<u32>() as i32)),
             format: format::argb8888.to_uint(),
+            // format: format::rgba8888.to_uint(),
         })
         .await?;
 
@@ -481,8 +487,7 @@ impl<Conn: ClientHandle> memfd_buffer<Conn> {
             if addr.is_null() {
                 return Err(io::Error::last_os_error());
             }
-            let buf =
-                ptr::slice_from_raw_parts_mut(addr.cast::<u32>(), self.size.in_pixels() as usize);
+            let buf = ptr::slice_from_raw_parts_mut(addr.cast::<u32>(), self.size.in_pixels() as usize);
             info!(?buf, "mapped buf");
 
             Ok(buf)
@@ -501,16 +506,47 @@ impl<Conn: ClientHandle> memfd_buffer<Conn> {
         }
     }
 
-    fn render_to_fd(&self, pixel_value: u32) -> io::Result<()> {
+    fn render_to_fd(&self, _pixel_value: u32) -> io::Result<()> {
         unsafe {
+            let src_fd = File::open(std::env::args().nth(1).ok_or_else(|| io::Error::other("missing file name"))?)?;
+            info!(?src_fd);
+            let src = {
+                let addr = libc::mmap(
+                    ptr::null_mut(),
+                    self.size.in_bytes() as _,
+                    PROT_READ,
+                    libc::MAP_PRIVATE,
+                    src_fd.as_raw_fd(),
+                    0,
+                );
+                if addr.is_null() {
+                    return Err(io::Error::last_os_error());
+                }
+                addr
+            };
             let buf = self.map_buf()?;
-            let data = buf.start();
+            let dst = buf.start();
 
-            info!("start writing buffer");
-            for offset in 0..buf.len() {
-                data.add(offset).write(pixel_value);
+            info!(?src, ?dst, "start writing buffer");
+            for offset in 0..(self.size.in_pixels() as usize) {
+                let val = src.cast::<[u8; 4]>().add(offset).read();
+                info!(offset, "{val:02x?}");
+
+                fn multiply(a: u8, channel: &mut u8) {
+                    *channel = ((*channel as u16 * a as u16) >> 8) as u8
+                }
+                let [a, mut r, mut g, mut b] = val;
+                multiply(a, &mut r);
+                multiply(a, &mut g);
+                multiply(a, &mut b);
+
+                dst.cast::<[u8; 4]>().add(offset).write([b, g, r, a]);
             }
             info!("finished writing buffer");
+
+            if libc::munmap(src, self.size.in_bytes() as _) < 0 {
+                return Err(io::Error::last_os_error());
+            }
 
             self.unmap_buf(buf)?;
             Ok(())

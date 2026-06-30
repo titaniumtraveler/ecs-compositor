@@ -82,3 +82,7 @@ impl From<Error> for crate::wl_display::event::error {
 pub const fn align<const ALIGN: u32>(len: u32) -> u32 {
     (len + ALIGN - 1) & !(ALIGN - 1)
 }
+
+pub const fn align_len<const ALIGN: u32>(len: u32) -> u32 {
+    (ALIGN - (len & (ALIGN - 1))) & (ALIGN - 1)
+}

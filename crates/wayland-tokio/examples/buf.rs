@@ -4,7 +4,7 @@ use ecs_compositor_tokio::{
         AsyncRecv, IoCount,
         recv::{
             self, Info, RecvBuf, RecvHandle,
-            io::RecvState,
+            io::{MessageInfo, RecvState},
             positions::FieldStorage,
             recv_handle::Offset,
             recv_stream::{SelectList, interface, prelude::*},
@@ -47,7 +47,7 @@ async fn main() -> io::Result<()> {
 
 trait ConnectionRecvBuf<'buf> {
     type Sock: AsyncRecv;
-    type Callback<'c>: recv::io::Callback
+    type Callback<'c>: recv::io::RecvCallback
     where
         Self: 'c;
     fn access(
@@ -91,12 +91,9 @@ struct ReceiverCb<'a, List: SelectList> {
     list: &'a mut List,
 }
 
-impl<'a, List: SelectList> recv::io::Callback for ReceiverCb<'a, List> {
-    fn fd_count(&mut self, hdr: message_header) -> usize {
-        self.list.hdr_fdcount(hdr).expect("unknown object").0
-    }
-    fn should_include(&mut self, _: message_header) -> bool {
-        true
+impl<'a, List: SelectList> recv::io::RecvCallback for ReceiverCb<'a, List> {
+    fn should_include(&mut self, hdr: message_header) -> Option<MessageInfo> {
+        Some(MessageInfo { fd_count: self.list.hdr_fdcount(hdr).expect("unknown object").0 })
     }
     fn slot_count(&mut self, _count: usize) -> usize {
         1
@@ -233,10 +230,10 @@ async fn inner() -> io::Result<()> {
     stream
         .try_for_each(|res| async {
             match res {
-                Interface2::I1(Opcode2::O1(msg)) => println!("{msg}\n"),
-                Interface2::I1(Opcode2::O2(msg)) => println!("{msg}"),
-                Interface2::I2(Opcode2::O1(msg)) => println!("{msg}"),
-                Interface2::I2(Opcode2::O2(msg)) => println!("{msg}"),
+                Iface::I01(Opcode::O01(msg)) => println!("{msg}\n"),
+                Iface::I01(Opcode::O02(msg)) => println!("{msg}"),
+                Iface::I02(Opcode::O01(msg)) => println!("{msg}"),
+                Iface::I02(Opcode::O02(msg)) => println!("{msg}"),
             }
             Ok(())
         })

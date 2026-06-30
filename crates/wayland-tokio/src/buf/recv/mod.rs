@@ -40,6 +40,9 @@ pub struct RecvBuf {
     pub unshared: Mutex<RecvState>,
 }
 
+unsafe impl Send for RecvBuf {}
+unsafe impl Sync for RecvBuf {}
+
 impl Debug for RecvBuf {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RecvBuf")

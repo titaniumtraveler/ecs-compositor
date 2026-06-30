@@ -1,11 +1,16 @@
-use crate::RawSliceExt;
+use bstr::ByteSlice;
+
+use crate::{RawSliceExt, primitives::align_len};
 use std::{
+    cmp::Ordering,
+    fmt::{self, Display},
+    io,
     ops::{Add, AddAssign},
     os::fd::RawFd,
     ptr::slice_from_raw_parts_mut,
 };
 
-pub trait Interface {
+pub trait Interface: Copy {
     const VERSION: u32;
     const NAME: &'static str;
     const DEFAULT: Self;
@@ -18,7 +23,7 @@ impl Interface for () {
 }
 
 pub trait Message {
-    type Interface;
+    type Interface: Interface;
     type Signature;
     type Direction;
     const VERSION: u32;
@@ -27,22 +32,52 @@ pub trait Message {
     const CTRL_LEN: usize;
 }
 
-pub struct Request;
-pub struct Event;
-
-pub trait InterfaceError {
-    type Error;
+pub trait Opcodes<Dir> {
+    const COUNT: u16;
+    type List;
 }
 
-pub enum Error {
-    InvalidObjId { val: u32 },
-    InvalidEnum { val: u32, name: &'static str },
-    TooShort { expected: BufLen, actual: BufLen },
+#[derive(Debug, Clone, Copy)]
+pub struct Request;
+#[derive(Debug, Clone, Copy)]
+pub struct Event;
+
+pub trait InterfaceError: Interface {
+    type Error;
 }
 
 impl Error {
     fn too_short(expected: BufLen, buf: &Buf) -> Self {
         Self::TooShort { expected, actual: buf.len() }
+    }
+}
+
+#[derive(Debug)]
+pub enum Error {
+    InvalidObjId { val: u32 },
+    InvalidEnum { val: u32, name: &'static str },
+    TooShort { expected: BufLen, actual: BufLen },
+    CustomMessage { msg: &'static str },
+}
+
+impl Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::InvalidObjId { val } => write!(f, "invalid object id: {val}"),
+            Error::InvalidEnum { val, name } => write!(f, "invalid enum value `{val}` for `{name}`"),
+            Error::TooShort { expected, actual } => write!(
+                f,
+                "buffer is too short. Expected: `{expected:?}`, Actual: {actual:?}"
+            ),
+            Error::CustomMessage { msg } => f.write_str(msg),
+        }
+    }
+}
+impl std::error::Error for Error {}
+
+impl From<Error> for io::Error {
+    fn from(value: Error) -> Self {
+        io::Error::other(value)
     }
 }
 
@@ -67,6 +102,13 @@ impl Buf {
     pub const fn len(&self) -> BufLen {
         BufLen { data: self.data.len(), ctrl: self.ctrl.len() }
     }
+
+    pub const fn is_empty(&self) -> bool {
+        self.data.is_empty() && self.ctrl.is_empty()
+    }
+    pub fn is_aligned(&self) -> bool {
+        unsafe { self.data.start().is_aligned() && self.ctrl.start().is_aligned() }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -77,11 +119,14 @@ pub struct BufLen {
     pub ctrl: usize,
 }
 impl BufLen {
-    pub fn with_data(data: usize) -> Self {
-        Self { data, ..Self::default() }
+    pub const DEFAULT: Self = Self { data: 0, ctrl: 0 };
+    /// `data` is in units of [`u32`]
+    pub const fn with_data(data: usize) -> Self {
+        Self { data, ..Self::DEFAULT }
     }
-    pub fn with_ctrl(ctrl: usize) -> Self {
-        Self { ctrl, ..Self::default() }
+    /// `ctrl` is in units of [`RawFd`]
+    pub const fn with_ctrl(ctrl: usize) -> Self {
+        Self { ctrl, ..Self::DEFAULT }
     }
 }
 
@@ -98,13 +143,13 @@ impl AddAssign for BufLen {
     }
 }
 
-pub trait Encode<T> {
+pub trait Encode<T = Self> {
     type Error;
     fn check_len(&self) -> BufLen;
     fn encode(&self, buf: &mut Buf) -> Result<(), Self::Error>;
 }
 
-pub trait Decode<'buf, T> {
+pub trait Decode<'buf, T = Self> {
     type Error;
     fn decode(buf: &mut Buf) -> Result<Self, Self::Error>
     where
@@ -112,7 +157,7 @@ pub trait Decode<'buf, T> {
 }
 
 /// The value is the 32-bit value of the signed int.
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 #[allow(non_camel_case_types)]
 pub struct int(pub i32);
 
@@ -151,11 +196,11 @@ impl Decode<'_, int> for int {
 }
 
 /// The value is the 32-bit value of the unsigned int.
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 #[allow(non_camel_case_types)]
 pub struct uint(pub u32);
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 #[allow(non_camel_case_types)]
 pub struct enumeration<I, T>(I, T);
 
@@ -197,7 +242,7 @@ impl Decode<'_, uint> for uint {
 /// It is a signed decimal type which offers a sign bit, 23 bits of
 /// integer precision and 8 bits of decimal precision. This is exposed as an opaque struct with
 /// conversion helpers to and from double and int on the C API side.
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 #[allow(non_camel_case_types)]
 pub struct fixed(pub u32);
 
@@ -237,7 +282,7 @@ impl Decode<'_, fixed> for fixed {
 /// Starts with 32-bit array size in bytes, followed by the array contents verbatim, and finally
 /// padding to a 32-bit boundary.
 #[allow(non_camel_case_types)]
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 pub struct array<'a>(pub &'a [u8]);
 
 impl Encode<array<'_>> for array<'_> {
@@ -307,6 +352,12 @@ impl<'buf> Decode<'buf, array<'buf>> for array<'buf> {
 #[derive(Clone, Copy)]
 pub struct string<'a>(pub &'a [u8]);
 
+impl<'a> fmt::Debug for string<'a> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("string").field(&self.0.as_bstr()).finish()
+    }
+}
+
 impl Encode<string<'_>> for string<'_> {
     type Error = Error;
     fn check_len(&self) -> BufLen {
@@ -328,10 +379,91 @@ impl<'buf> Decode<'buf, string<'buf>> for string<'buf> {
     }
 }
 
+impl<'a> Encode<string<'a>> for &'a str {
+    type Error = Error;
+
+    fn check_len(&self) -> BufLen {
+        BufLen::with_data(1 + (self.len() + 1).div_ceil(4))
+    }
+
+    fn encode(&self, buf: &mut Buf) -> Result<(), Self::Error> {
+        unsafe {
+            let len_ptr = buf
+                .data
+                .split_arr::<1>()
+                .ok_or_else(|| Error::too_short(BufLen::with_data(1), buf))?
+                .cast::<u32>();
+
+            let len = self.len().div_ceil(4);
+            let contents_ptr = buf
+                .data
+                .split_at(len)
+                .ok_or_else(|| Error::too_short(BufLen::with_data(len), buf))?
+                .cast::<u8>();
+            let padding_ptr = contents_ptr.add(self.len());
+
+            len_ptr
+                .write(TryInto::<u32>::try_into(self.len() + 1).expect("slice has to be shorter than u32::MAX bytes"));
+            contents_ptr.copy_from(self.as_ptr(), self.len());
+            let padding_plus_nul = align_len::<4>(self.len() as u32 + 1) + 1;
+            padding_ptr.write_bytes(0, padding_plus_nul as usize);
+
+            Ok(())
+        }
+    }
+}
+
+impl<'buf> Decode<'buf, string<'buf>> for &'buf str {
+    type Error = Error;
+    fn decode(buf: &mut Buf) -> Result<Self, Self::Error>
+    where
+        Self: Sized,
+    {
+        let string(str) = string::decode(buf)?;
+        let (Some(b'\0') | None) = str.last() else {
+            return Err(Error::CustomMessage { msg: "expected null terminator at the end of the string" });
+        };
+
+        str::from_utf8(&str[..(str.len() - 1)]).map_err(|_| Error::CustomMessage { msg: "invalid UTF-8" })
+    }
+}
+
 /// 32-bit object ID. A null value is represented with an ID of 0.
 #[allow(non_camel_case_types)]
 #[derive(Clone, Copy)]
 pub struct object<I>(pub I, pub u32);
+
+impl<I: Interface> fmt::Debug for object<I> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("object").field(&I::NAME).field(&self.1).finish()
+    }
+}
+
+impl<I> Eq for object<I> {}
+impl<I> PartialEq for object<I> {
+    fn eq(&self, other: &Self) -> bool {
+        self.1 == other.1
+    }
+}
+impl<I> Ord for object<I> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.1.cmp(&other.1)
+    }
+}
+impl<I> PartialOrd for object<I> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl<I: Interface> Display for object<I> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("object") //
+            .field(&format_args!("{}", I::NAME))
+            .field(&self.1)
+            .finish()
+    }
+}
 
 impl<I> Encode<Option<object<I>>> for Option<object<I>> {
     type Error = Error;
@@ -360,9 +492,6 @@ impl<I> Encode<object<I>> for object<I> {
         BufLen::with_data(1)
     }
     fn encode(&self, buf: &mut Buf) -> Result<(), Self::Error> {
-        if self.1 == 0 {
-            return Err(Error::InvalidObjId { val: 0 });
-        }
         uint(self.1).encode(buf)
     }
 }
@@ -372,10 +501,7 @@ impl<I: Interface> Decode<'_, object<I>> for object<I> {
     where
         Self: Sized,
     {
-        match uint::decode(buf)?.0 {
-            0 => Err(Error::InvalidObjId { val: 0 }),
-            id => Ok(object(I::DEFAULT, id)),
-        }
+        Ok(object(I::DEFAULT, uint::decode(buf)?.0))
     }
 }
 
@@ -384,8 +510,34 @@ impl<I: Interface> Decode<'_, object<I>> for object<I> {
 /// but in the case where it’s not specified, a new_id is preceded by a string specifying the
 /// interface name, and a uint specifying the version.
 #[allow(non_camel_case_types)]
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 pub struct newid<I>(pub I, pub u32);
+
+impl<I> Eq for newid<I> {}
+impl<I> PartialEq for newid<I> {
+    fn eq(&self, other: &Self) -> bool {
+        self.1 == other.1
+    }
+}
+impl<I> Ord for newid<I> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.1.cmp(&other.1)
+    }
+}
+impl<I> PartialOrd for newid<I> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl<I: Interface> Display for newid<I> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("newid") //
+            .field(&format_args!("{}", I::NAME))
+            .field(&self.1)
+            .finish()
+    }
+}
 
 impl<I> Encode<newid<I>> for newid<I> {
     type Error = Error;
@@ -411,7 +563,7 @@ impl<I: Interface> Decode<'_, newid<I>> for newid<I> {
 /// but in the case where it’s not specified, a new_id is preceded by a string specifying the
 /// interface name, and a uint specifying the version.
 #[allow(non_camel_case_types)]
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 pub struct newid_dyn<'buf> {
     pub interface: string<'buf>,
     pub version: uint,
@@ -448,7 +600,7 @@ impl<'buf> Decode<'buf, newid_dyn<'buf>> for newid_dyn<'buf> {
 /// The file descriptor is not stored in the message buffer, but in the ancillary data of the UNIX
 /// domain socket message (msg_control).
 #[allow(non_camel_case_types)]
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 pub struct fd(pub RawFd);
 
 impl Encode<fd> for fd {
@@ -608,3 +760,68 @@ macro_rules! callback_impl_decode {
 }
 impl_tuple_list!(callback_impl_encode);
 impl_tuple_list!(callback_impl_decode);
+
+#[allow(non_camel_case_types)]
+#[derive(Clone, Copy)]
+pub struct message_header<I = ()> {
+    pub object_id: object<I>,
+    pub datalen: u16,
+    pub opcode: u16,
+}
+
+impl<I: Interface> fmt::Debug for message_header<I> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("message_header")
+            .field("object_id", &self.object_id)
+            .field("datalen", &self.datalen)
+            .field("opcode", &self.opcode)
+            .finish()
+    }
+}
+
+impl<I: Interface> Encode for message_header<I> {
+    type Error = Error;
+    fn check_len(&self) -> BufLen {
+        Self::LEN
+    }
+
+    fn encode(&self, buf: &mut Buf) -> Result<(), Self::Error> {
+        self.object_id.encode(buf)?;
+        let Self { datalen, opcode, .. } = self;
+        uint((*datalen as u32) << 16 | (*opcode as u32)).encode(buf)
+    }
+}
+impl<I: Interface> Decode<'_> for message_header<I> {
+    type Error = Error;
+    fn decode(buf: &mut Buf) -> Result<Self, Self::Error>
+    where
+        Self: Sized,
+    {
+        let object_id = <object<I> as Decode>::decode(buf)?;
+        let val = <uint as Decode>::decode(buf)?.0;
+
+        Ok(Self {
+            //
+            object_id,
+            datalen: (val >> 16) as u16,
+            opcode: (val & ((1 << 16) - 1)) as u16,
+        })
+    }
+}
+
+impl<I> message_header<I> {
+    pub const LEN: BufLen = BufLen::with_data(2);
+
+    pub fn content_len(&self) -> BufLen {
+        assert!(self.datalen.is_multiple_of(4) && 8 <= self.datalen);
+        let data = self.datalen / 4 - 2;
+
+        BufLen::with_data(data as usize)
+    }
+}
+
+impl message_header {
+    pub fn cast<I: Interface>(self) -> message_header<I> {
+        message_header { object_id: object(I::DEFAULT, self.object_id.1), datalen: self.datalen, opcode: self.opcode }
+    }
+}

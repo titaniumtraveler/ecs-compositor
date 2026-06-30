@@ -1,5 +1,5 @@
 use crate::{Interface, Opcode, Value, object, uint};
-use std::os::unix::prelude::RawFd;
+use std::{marker::PhantomData, num::NonZero, os::unix::prelude::RawFd};
 
 pub trait Message<'data>: Value<'data> {
     type Interface: Interface;
@@ -54,5 +54,18 @@ impl message_header {
 
     pub fn content_len(&self) -> u16 {
         self.datalen.wrapping_sub(self.len() as u16)
+    }
+}
+
+impl From<crate::new::message_header> for message_header {
+    fn from(crate::new::message_header { object_id, datalen, opcode }: crate::new::message_header) -> Self {
+        Self {
+            object_id: object {
+                id: NonZero::new(object_id.1).expect("object id is not allowed to be zero"),
+                _marker: PhantomData,
+            },
+            datalen,
+            opcode,
+        }
     }
 }
