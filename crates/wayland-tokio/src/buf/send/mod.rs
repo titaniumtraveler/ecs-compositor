@@ -470,32 +470,32 @@ impl SendBuf {
         let mut data_wrap: Option<u32> = None;
         let mut ctrl_wrap: Option<u16> = None;
 
-        let mut data = match commit.data().cmp(&free.data()) {
+        let mut data = match free.data().cmp(&commit.data()) {
             Ordering::Equal => {
                 return Poll::Ready(Ok(false));
             }
 
-            // .. commit °°° free ..
+            // .. free °°° commit ..
             Ordering::Less => {
-                let len = free.data() - commit.data();
+                let len = commit.data() - free.data();
 
                 data_buf[0] = self.data_iovec(free.data(), len);
                 &mut data_buf[..1]
             }
-            // °° free ... commit °° wrap ..
+            // °° commit ... free °° wrap ..
             Ordering::Greater => {
                 let wrap = self.shared.data_wrap.load(Acquire) as _;
                 debug_assert!(wrap != 0 && commit.data() <= wrap);
                 data_wrap = Some(wrap);
 
-                match commit.data() == wrap {
+                match free.data() == wrap {
                     true => {
                         data_buf[0] = self.data_iovec(0, free.data());
                         &mut data_buf[..1]
                     }
                     false => {
-                        data_buf[0] = self.data_iovec(commit.data(), wrap - commit.data());
-                        data_buf[1] = self.data_iovec(0, free.data());
+                        data_buf[0] = self.data_iovec(free.data(), wrap - free.data());
+                        data_buf[1] = self.data_iovec(0, commit.data());
                         &mut data_buf[..2]
                     }
                 }
@@ -505,27 +505,27 @@ impl SendBuf {
         let mut ctrl = match commit.ctrl().cmp(&free.ctrl()) {
             Ordering::Equal => &mut ctrl_buf[..0],
 
-            // .. commit °°° free ..
+            // .. free °°° commit ..
             Ordering::Less => {
-                let len = free.ctrl() - commit.ctrl();
+                let len = commit.ctrl() - free.ctrl();
 
                 ctrl_buf[0] = self.ctrl_iovec(free.ctrl(), len);
                 &mut ctrl_buf[..1]
             }
-            // °° free ... commit °° wrap ..
+            // °° commit ... free °° wrap ..
             Ordering::Greater => {
                 let wrap = self.shared.ctrl_wrap.load(Acquire) as _;
-                debug_assert!(wrap != 0 && commit.ctrl() <= wrap);
+                debug_assert!(wrap != 0 && free.ctrl() <= wrap);
                 ctrl_wrap = Some(wrap);
 
-                match commit.ctrl() == wrap {
+                match free.ctrl() == wrap {
                     true => {
-                        ctrl_buf[0] = self.ctrl_iovec(0, free.ctrl());
+                        ctrl_buf[0] = self.ctrl_iovec(0, commit.ctrl());
                         &mut ctrl_buf[..1]
                     }
                     false => {
-                        ctrl_buf[0] = self.ctrl_iovec(commit.ctrl(), wrap - commit.ctrl());
-                        ctrl_buf[1] = self.ctrl_iovec(0, free.ctrl());
+                        ctrl_buf[0] = self.ctrl_iovec(free.ctrl(), wrap - free.ctrl());
+                        ctrl_buf[1] = self.ctrl_iovec(0, commit.ctrl());
                         &mut ctrl_buf[..2]
                     }
                 }
@@ -559,38 +559,46 @@ impl SendBuf {
                 let ctrl = ctrl as u16;
 
                 let new_data = match data_wrap {
+                    // .. free °°° commit ..
                     None => {
-                        let len = free.data() - commit.data();
-                        debug_assert!(data < len);
+                        let len = commit.data() - free.data();
+                        debug_assert!(data <= len);
                         commit.data() + data
                     }
+                    // °° commit ... free °° wrap ..
                     Some(wrap) => {
-                        let wrap_len = wrap - commit.data();
+                        let wrap_len = wrap - free.data();
                         match data < wrap_len {
-                            true => commit.data() + data,
+                            true => free.data() + data,
                             // °° (data - len) .. commit .. free °° wrap ..
                             false => {
                                 self.shared.data_wrap.store(0, Release);
-                                0 + data - wrap_len
+                                let len = 0 + data - wrap_len;
+                                debug_assert!(len <= commit.data());
+                                len
                             }
                         }
                     }
                 };
 
                 let new_ctrl = match ctrl_wrap {
+                    // .. free °°° commit ..
                     None => {
-                        let len = free.ctrl() - commit.ctrl();
-                        debug_assert!(ctrl < len);
+                        let len = commit.ctrl() - free.ctrl();
+                        debug_assert!(ctrl <= len);
                         commit.ctrl() + ctrl
                     }
+                    // °° commit ... free °° wrap ..
                     Some(wrap) => {
-                        let wrap_len = wrap - commit.ctrl();
+                        let wrap_len = wrap - free.ctrl();
                         match ctrl < wrap_len {
-                            true => commit.ctrl() + ctrl,
+                            true => free.ctrl() + ctrl,
                             // °° (ctrl - len) .. commit .. free °° wrap ..
                             false => {
                                 self.shared.ctrl_wrap.store(0, Release);
-                                0 + ctrl - wrap_len
+                                let len = 0 + ctrl - wrap_len;
+                                debug_assert!(len <= commit.ctrl());
+                                len
                             }
                         }
                     }
