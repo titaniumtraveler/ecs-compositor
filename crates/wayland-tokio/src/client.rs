@@ -439,25 +439,50 @@ impl<'a> SendSock<'a> {
     }
 }
 
-// pub(crate) struct DbgMsg(pub msghdr);
-// impl Debug for DbgMsg {
-//     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-//         let msghdr { msg_name, msg_namelen, msg_iov, msg_iovlen, msg_control, msg_controllen, msg_flags } = &self.0;
-//         let mut s = f.debug_struct("msghdr");
-//
-//         if !msg_name.is_null() {
-//             s.field(
-//                 "msg_name",
-//                 &format_args!(
-//                     "{:?}",
-//                     slice_from_raw_parts(msg_name.cast::<u8>(), *msg_namelen as usize)
-//                 ),
-//             );
-//         }
-//
-//         todo!()
-//     }
-// }
+pub(crate) struct DbgMsg(pub msghdr);
+impl Debug for DbgMsg {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        let msghdr { msg_name, msg_namelen, msg_iov, msg_iovlen, msg_control, msg_controllen, msg_flags } = &self.0;
+        let mut s = f.debug_struct("msghdr");
+
+        if !msg_name.is_null() {
+            s.field(
+                "msg_name",
+                &format_args!(
+                    "{:?}",
+                    slice_from_raw_parts(msg_name.cast::<u8>(), *msg_namelen as usize)
+                ),
+            );
+        }
+        if !msg_iov.is_null() {
+            let iov = unsafe { &*slice_from_raw_parts(msg_iov.cast::<iovec>(), *msg_iovlen) };
+            s.field("msg_iov", &format_args!("{:?}", iov));
+
+            s.field("msg_iov_data", &IovData(iov));
+            struct IovData<'a>(&'a [iovec]);
+            impl Debug for IovData<'_> {
+                fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+                    let mut s = f.debug_list();
+                    for iovec { iov_base, iov_len } in self.0 {
+                        if iov_base.is_null() {
+                            let slice: &[u8] = &[];
+                            s.entry(&slice);
+                        }
+
+                        let slice = unsafe { &*slice_from_raw_parts(iov_base.cast::<u8>(), *iov_len) };
+                        s.entry(&format_args!("{slice:?}"));
+                    }
+                    s.finish()
+                }
+            }
+        }
+
+        // TODO: msg_control
+
+        // TODO: msg_flags
+        s.finish()
+    }
+}
 
 impl AsyncSend for SendSock<'_> {
     /// TODO: If there are more than `SCM_MAX_FD` file descriptors,
@@ -561,7 +586,7 @@ impl AsyncSend for SendSock<'_> {
             debug_assert_eq!(ctrl_consumed, ctrl_to_consume);
             debug_assert!({ cmsg_data.cast::<u8>() <= unsafe { (cmsg_buf.as_mut_slice() as *mut [u8]).end() } });
 
-            trace!(?msg, "sendmsg()");
+            trace!("{:#?}", DbgMsg(msg));
 
             let data_to_consume = {
                 let ret = unsafe { libc::sendmsg(fd, &msg, MSG_DONTWAIT) };
