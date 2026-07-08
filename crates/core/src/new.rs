@@ -128,6 +128,10 @@ impl BufLen {
     pub const fn with_ctrl(ctrl: usize) -> Self {
         Self { ctrl, ..Self::DEFAULT }
     }
+
+    pub const fn data_in_bytes(&self) -> usize {
+        self.data * 4
+    }
 }
 
 impl Add for BufLen {
@@ -847,7 +851,7 @@ where
     fn encode(&self, buf: &mut Buf) -> Result<(), Self::Error> {
         let hdr = message_header {
             object_id: self.0,
-            datalen: <message_header>::LEN.data as u16 + self.1.check_len().data as u16,
+            datalen: <message_header>::LEN.data_in_bytes() as u16 + self.1.check_len().data_in_bytes() as u16,
             opcode: M::OPCODE,
         };
 
