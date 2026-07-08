@@ -107,7 +107,7 @@ impl Buf {
         self.data.is_empty() && self.ctrl.is_empty()
     }
     pub fn is_aligned(&self) -> bool {
-        unsafe { self.data.start().is_aligned() && self.ctrl.start().is_aligned() }
+        self.data.ptr().is_aligned() && self.ctrl.ptr().is_aligned()
     }
 }
 
@@ -432,6 +432,11 @@ impl<'buf> Decode<'buf, string<'buf>> for &'buf str {
 #[allow(non_camel_case_types)]
 #[derive(Clone, Copy)]
 pub struct object<I>(pub I, pub u32);
+impl<I: Interface> object<I> {
+    pub fn to_newid(self) -> newid<I> {
+        newid(self.0, self.1)
+    }
+}
 
 impl<I: Interface> fmt::Debug for object<I> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -823,5 +828,30 @@ impl<I> message_header<I> {
 impl message_header {
     pub fn cast<I: Interface>(self) -> message_header<I> {
         message_header { object_id: object(I::DEFAULT, self.object_id.1), datalen: self.datalen, opcode: self.opcode }
+    }
+}
+
+#[allow(non_camel_case_types)]
+#[derive(Clone, Copy)]
+pub struct message<M: Message>(pub object<M::Interface>, pub M);
+
+impl<M> Encode for message<M>
+where
+    M: Message + Encode<M::Signature, Error: From<Error>>,
+{
+    type Error = M::Error;
+
+    fn check_len(&self) -> BufLen {
+        <message_header>::LEN + self.1.check_len()
+    }
+    fn encode(&self, buf: &mut Buf) -> Result<(), Self::Error> {
+        let hdr = message_header {
+            object_id: self.0,
+            datalen: <message_header>::LEN.data as u16 + self.1.check_len().data as u16,
+            opcode: M::OPCODE,
+        };
+
+        hdr.encode(buf)?;
+        self.1.encode(buf)
     }
 }

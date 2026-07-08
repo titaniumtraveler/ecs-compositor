@@ -24,31 +24,29 @@ pub struct Msg {
 
 impl Msg {
     fn init_msghdr<'a>(self, hdr: &'a mut MaybeUninit<msghdr>, iovec: &'a mut MaybeUninit<iovec>) -> &'a mut msghdr {
-        unsafe {
-            let iovec = iovec.write(iovec { iov_base: self.data.start().cast(), iov_len: self.data.len() });
+            let iovec = iovec.write(iovec { iov_base: self.data.ptr().cast(), iov_len: self.data.len() });
 
             hdr.write(msghdr {
                 msg_name: null_mut(),
                 msg_namelen: 0,
                 msg_iov: iovec,
                 msg_iovlen: 1,
-                msg_control: self.ctrl.start().cast(),
+                msg_control: self.ctrl.ptr().cast(),
                 msg_controllen: self.ctrl.len(),
                 msg_flags: self.flags,
             })
-        }
     }
 
     pub fn recv(&mut self, socket: RawFd, flags: c_int) -> Result<Option<Self>, c_int> {
         unsafe {
-            let mut iovec = iovec { iov_base: self.data.start().cast(), iov_len: self.data.len() };
+            let mut iovec = iovec { iov_base: self.data.ptr().cast(), iov_len: self.data.len() };
 
             let mut msg = msghdr {
                 msg_name: null_mut(),
                 msg_namelen: 0,
                 msg_iov: &mut iovec,
                 msg_iovlen: 1,
-                msg_control: self.ctrl.start().cast(),
+                msg_control: self.ctrl.ptr().cast(),
                 msg_controllen: self.ctrl.len(),
                 msg_flags: self.flags,
             };
@@ -61,14 +59,14 @@ impl Msg {
     #[instrument(name = "sendmsg", level = "trace", ret, skip_all)]
     pub fn send(&mut self, socket: RawFd, flags: c_int) -> Result<Option<Msg>, c_int> {
         unsafe {
-            let mut iovec = iovec { iov_base: self.data.start().cast(), iov_len: self.data.len() };
+            let mut iovec = iovec { iov_base: self.data.ptr().cast(), iov_len: self.data.len() };
 
             let msg = msghdr {
                 msg_name: null_mut(),
                 msg_namelen: 0,
                 msg_iov: &mut iovec,
                 msg_iovlen: 1,
-                msg_control: self.ctrl.start().cast(),
+                msg_control: self.ctrl.ptr().cast(),
                 msg_controllen: self.ctrl.len(),
                 msg_flags: self.flags,
             };
@@ -218,13 +216,12 @@ mod tests {
         io::{stdin, stdout},
         os::fd::{AsRawFd, RawFd},
     };
-    use tracing::Level;
 
     #[test]
     #[allow(unused)]
     fn test_sockpair() {
         unsafe {
-            tracing_subscriber::fmt().with_max_level(Level::TRACE).pretty().init();
+            ecs_helpers::tracing::setup_tracing();
 
             let mut sv: [RawFd; 2] = [0, 0];
             let ret = socketpair(AF_UNIX, SOCK_STREAM, 0, &mut sv as *mut _);

@@ -1,31 +1,38 @@
 use crate::{
     buf::{
-        AsyncRecv, IoCount,
+        AsyncRecv, AsyncSend, IoCount,
         recv::{RecvBuf, RecvHandle, RecvState},
+        send::{MessageList, SendBuf},
     },
     dispatch::{CallbackState, ClientId, Dispatch, GetDispatchClient, Listener, register::RegisterListeners},
     msg_io::cmsg_cursor::{self, CmsgCursor},
 };
 use ecs_compositor_core::{RawSliceExt, new::Event};
-use libc::{CMSG_SPACE, MSG_DONTWAIT, SCM_RIGHTS, SOL_SOCKET, cmsghdr, msghdr};
+use futures::future::poll_fn;
+use libc::{
+    CMSG_DATA, CMSG_FIRSTHDR, CMSG_LEN, CMSG_SPACE, MSG_DONTWAIT, SCM_RIGHTS, SOL_SOCKET, c_int, c_uint, cmsghdr,
+    iovec, msghdr,
+};
 use std::{
-    cmp,
+    borrow::Borrow,
+    cmp::{self, Ordering},
+    ffi::c_void,
     fmt::{self, Debug, Formatter},
     io,
     marker::PhantomPinned,
-    mem,
+    mem::{self, size_of},
     os::{
         fd::{AsRawFd, FromRawFd, RawFd},
         unix::net::UnixStream,
     },
     path::PathBuf,
-    pin::Pin,
-    ptr,
+    pin::{Pin, pin},
+    ptr::{self, slice_from_raw_parts},
     sync::{Arc, Mutex},
     task::{Context, Poll, ready},
 };
-use tokio::io::unix::AsyncFd;
-use tracing::{debug, instrument, trace, warn};
+use tokio::io::{Ready, unix::AsyncFd};
+use tracing::{debug, info, instrument, trace, warn};
 
 #[derive(Debug, Clone)]
 pub struct Client(pub(crate) Arc<ClientInner>);
@@ -63,19 +70,44 @@ impl Client {
     pub fn connect_to_sock() -> io::Result<Self> {
         let fd = open_wayland_sock()?;
         Ok(Self(Arc::new(ClientInner {
-            recv_state: Mutex::new(Receiver::new(&fd)?),
+            recv_state: Mutex::new(Receiver::new()),
             recv_dispatch: Default::default(),
             recv_buf: RecvBuf::new(),
-            sock: fd,
+            send_buf: SendBuf::new(),
+            sock: AsyncFd::new(fd)?,
         })))
     }
 
     pub fn sock(&self) -> &UnixStream {
-        &self.0.sock
+        self.0.sock.get_ref()
     }
 
     pub fn recv<'a, C: RegisterListeners<'a, Direction = Event> + Clone>(&'a self, listener: C) -> Listener<'a, C> {
         Listener::new(self, listener)
+    }
+
+    pub async fn send<M: MessageList>(&self, msgs: impl Borrow<M>) -> io::Result<()>
+    where
+        M::Error: std::error::Error + Send + Sync + 'static,
+    {
+        let msgs = msgs.borrow();
+        // acquire (or poll) buffer
+        let handle = poll_fn(|cx| self.0.send_buf.poll_acquire(msgs.check_len(), cx)).await;
+        {
+            let mut buf = handle.get_buf();
+
+            // write messages into buffer
+            msgs.encode(&mut buf).map_err(io::Error::other)?;
+        }
+        handle.commit();
+        info!("{:#?}", self.0.send_buf);
+
+        // try sending buffer content
+        let mut sock = pin!(SendSock::new(&self.0.sock));
+        poll_fn(|cx| self.0.send_buf.poll_send(sock.as_mut(), cx)).await?;
+
+        // flushing ?
+        Ok(())
     }
 }
 
@@ -83,8 +115,11 @@ impl Client {
 pub(crate) struct ClientInner {
     pub(crate) recv_state: Mutex<Receiver>,
     pub(crate) recv_dispatch: Mutex<Dispatch>,
-    pub(crate) sock: UnixStream,
     pub(crate) recv_buf: RecvBuf,
+
+    pub(crate) send_buf: SendBuf,
+
+    pub(crate) sock: AsyncFd<UnixStream>,
 }
 
 impl ClientInner {
@@ -126,7 +161,7 @@ impl Future for FutRecv<'_> {
                 if clients.is_full() {
                     return Poll::Ready(Ok(false));
                 }
-                let (handle, parse_err, io_err) = ready!(state.as_mut().poll(&mut dispatch, buf, cx));
+                let (handle, parse_err, io_err) = ready!(state.as_mut().poll(&client.sock, &mut dispatch, buf, cx));
 
                 let mut do_return = false;
                 if let Some(handle) = handle {
@@ -182,16 +217,17 @@ impl Future for FutRecv<'_> {
 #[derive(Debug)]
 pub(crate) struct Receiver {
     state: RecvState,
-    sock: RecvSock,
+    sock_state: RecvSockState,
 }
 
 impl Receiver {
-    fn new(fd: &impl AsRawFd) -> io::Result<Self> {
-        Ok(Self { sock: RecvSock::new(fd.as_raw_fd())?, state: RecvState::new() })
+    fn new() -> Self {
+        Self { sock_state: RecvSockState::new(), state: RecvState::new() }
     }
 
     pub(crate) fn poll<'buf>(
         self: Pin<&mut Self>,
+        sock: &AsyncFd<UnixStream>,
         dispatch: &mut Dispatch,
         buf: &'buf RecvBuf,
         cx: &mut Context<'_>,
@@ -201,14 +237,19 @@ impl Receiver {
         Option<io::Error>,
     )> {
         unsafe {
-            let Self { state, sock } = self.get_unchecked_mut();
-            state.recv(Pin::new_unchecked(sock), buf, dispatch, cx)
+            let Self { state, sock_state } = self.get_unchecked_mut();
+            let mut sock = RecvSock { sock, state: sock_state };
+
+            state.recv(Pin::new(&mut sock), buf, dispatch, cx)
         }
     }
 }
 
-struct RecvSock {
-    fd: AsyncFd<RawFd>,
+struct RecvSock<'a> {
+    sock: &'a AsyncFd<UnixStream>,
+    state: &'a mut RecvSockState,
+}
+struct RecvSockState {
     cmsg_buf: [u8; unsafe { CMSG_SPACE(4 * 252) as usize }],
 
     cmsg_cursor: Option<CmsgCursor>,
@@ -216,14 +257,13 @@ struct RecvSock {
     _pinned: PhantomPinned,
 }
 
-unsafe impl Send for RecvSock {}
-unsafe impl Sync for RecvSock {}
+unsafe impl Send for RecvSockState {}
+unsafe impl Sync for RecvSockState {}
 
-impl Debug for RecvSock {
+impl Debug for RecvSockState {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        let Self { fd, cmsg_buf: _, cmsg_cursor, ctrl_cursor, _pinned: _ } = self;
+        let Self { cmsg_buf: _, cmsg_cursor, ctrl_cursor, _pinned: _ } = self;
         f.debug_struct("Sock")
-            .field("fd", &fd)
             // .field("cmsg_buf", &"<omitted>")
             .field("cmsg_cursor", &cmsg_cursor)
             .field("ctrl_cursor", &ctrl_cursor)
@@ -232,22 +272,21 @@ impl Debug for RecvSock {
     }
 }
 
-impl RecvSock {
-    fn new(sock: RawFd) -> io::Result<Self> {
-        let fd = AsyncFd::new(sock).unwrap();
-
-        Ok(Self { fd, cmsg_buf: [0; _], cmsg_cursor: None, ctrl_cursor: None, _pinned: PhantomPinned })
+impl RecvSockState {
+    fn new() -> Self {
+        Self { cmsg_buf: [0; _], cmsg_cursor: None, ctrl_cursor: None, _pinned: PhantomPinned }
     }
 }
 
-impl AsyncRecv for RecvSock {
+impl AsyncRecv for RecvSock<'_> {
     fn poll_recv(
-        self: std::pin::Pin<&mut Self>,
+        self: Pin<&mut Self>,
         data_buf: &mut &mut [libc::iovec],
         ctrl_buf: &mut &mut [libc::iovec],
         cx: &mut Context<'_>,
     ) -> Poll<io::Result<IoCount>> {
-        let Self { fd, cmsg_buf, cmsg_cursor, ctrl_cursor, .. } = unsafe { self.get_unchecked_mut() };
+        let RecvSock { sock: fd, state: RecvSockState { cmsg_buf, cmsg_cursor, ctrl_cursor, .. } } =
+            unsafe { self.get_unchecked_mut() };
         // info!(fd = ?fd.get_ref(), ?cmsg_cursor, ?ctrl_cursor, "Sock::poll_recv()");
         'recv: loop {
             let mut guard = ready!({
@@ -378,6 +417,224 @@ impl AsyncRecv for RecvSock {
 
             debug!(data_count, ctrl_count, "return");
             break Poll::Ready(Ok(IoCount { data: data_count, ctrl: ctrl_count }));
+        }
+    }
+}
+
+/// According to `man unix(7)`
+/// SCM_MAX_FD has the value 253 (or 255 before Linux 2.6.38)
+const SCM_MAX_FD: c_uint = 253;
+const SIZE_OF_RAWFD: c_uint = size_of::<RawFd>() as u32;
+
+#[derive(Debug)]
+struct SendSock<'a> {
+    fd: &'a AsyncFd<UnixStream>,
+    is_closed: bool,
+    err: Option<io::Error>,
+}
+
+impl<'a> SendSock<'a> {
+    pub fn new(fd: &'a AsyncFd<UnixStream>) -> Self {
+        Self { fd, is_closed: false, err: None }
+    }
+}
+
+// pub(crate) struct DbgMsg(pub msghdr);
+// impl Debug for DbgMsg {
+//     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+//         let msghdr { msg_name, msg_namelen, msg_iov, msg_iovlen, msg_control, msg_controllen, msg_flags } = &self.0;
+//         let mut s = f.debug_struct("msghdr");
+//
+//         if !msg_name.is_null() {
+//             s.field(
+//                 "msg_name",
+//                 &format_args!(
+//                     "{:?}",
+//                     slice_from_raw_parts(msg_name.cast::<u8>(), *msg_namelen as usize)
+//                 ),
+//             );
+//         }
+//
+//         todo!()
+//     }
+// }
+
+impl AsyncSend for SendSock<'_> {
+    /// TODO: If there are more than `SCM_MAX_FD` file descriptors,
+    /// and there is only one [`libc::sendmsg()`] call,
+    /// the rest of the file descriptors will only be written when there is more data to write.
+    ///
+    /// Seems unlikely to happen in real programs, so this is probably fine.
+    #[instrument(level = "debug", ret)]
+    fn poll_send(
+        self: Pin<&mut Self>,
+        data_buf: &mut &mut [libc::iovec],
+        ctrl_buf: &mut &mut [libc::iovec],
+        cx: &mut Context<'_>,
+    ) -> Poll<io::Result<IoCount>> {
+        let SendSock { fd, err, is_closed } = Pin::into_inner(self);
+        let mut guard = ready!(fd.poll_write_ready(cx))?;
+        let fd = fd.as_raw_fd();
+
+        if let Some(err) = err.take() {
+            return Poll::Ready(Err(err));
+        }
+        if *is_closed {
+            return Poll::Ready(Ok(IoCount { data: 0, ctrl: 0 }));
+        }
+
+        #[repr(C)]
+        union CmsgBuf {
+            buf: [u8; unsafe { CMSG_SPACE(SIZE_OF_RAWFD * SCM_MAX_FD) as _ }],
+            _align: cmsghdr,
+        }
+        let mut cmsg_buf = CmsgBuf { buf: [0; _] };
+        let cmsg_buf = unsafe { &mut cmsg_buf.buf };
+
+        let mut written = IoCount { data: 0, ctrl: 0 };
+        loop {
+            if data_buf.is_empty() {
+                break;
+            }
+
+            let msg_iov: *mut [iovec] = *data_buf;
+            let ctrl_to_consume = ctrl_buf
+                .iter()
+                .map(|iovec| iovec.iov_len / size_of::<RawFd>())
+                .sum::<usize>()
+                .min(SCM_MAX_FD as _) as c_uint;
+
+            let msg = msghdr {
+                msg_name: ptr::null_mut(),
+                msg_namelen: 0,
+                msg_iov: msg_iov.ptr(),
+                msg_iovlen: msg_iov.len(),
+                msg_control: cmsg_buf.as_mut_ptr().cast(),
+                msg_controllen: unsafe { CMSG_SPACE(SIZE_OF_RAWFD * ctrl_to_consume) as _ },
+                msg_flags: 0,
+            };
+
+            let cmsg = unsafe { &mut *CMSG_FIRSTHDR(&msg) };
+            cmsg.cmsg_level = SOL_SOCKET;
+            cmsg.cmsg_type = SCM_RIGHTS;
+            cmsg.cmsg_len = unsafe { CMSG_LEN(SIZE_OF_RAWFD * ctrl_to_consume) } as _;
+
+            let mut cmsg_data = unsafe { CMSG_DATA(cmsg) }.cast::<RawFd>();
+
+            let mut ctrl_consumed = 0;
+            let mut ctrl_iov_consumed = 0;
+            let mut ctrl_consumed_from_last_iov = None;
+            unsafe {
+                for iovec { iov_base, iov_len } in ctrl_buf.iter_mut() {
+                    let iov_len_in_rawfd = *iov_len as u32 / SIZE_OF_RAWFD;
+                    match iov_len_in_rawfd.cmp(&(ctrl_to_consume - ctrl_consumed)) {
+                        Ordering::Less => {
+                            let len = ctrl_to_consume - iov_len_in_rawfd;
+                            ctrl_consumed += len;
+
+                            cmsg_data.copy_from(<*mut c_void>::cast::<RawFd>(*iov_base), len as _);
+                            cmsg_data = cmsg_data.add(len as _);
+
+                            ctrl_iov_consumed += 1;
+                        }
+                        Ordering::Greater => {
+                            let len = ctrl_to_consume;
+                            ctrl_consumed += len;
+
+                            cmsg_data.copy_from(<*mut c_void>::cast::<RawFd>(*iov_base), len as _);
+                            cmsg_data = cmsg_data.add(len as _);
+
+                            ctrl_consumed_from_last_iov = Some(len as usize);
+                        }
+                        Ordering::Equal => {
+                            let len = ctrl_to_consume - ctrl_consumed;
+                            ctrl_consumed += len;
+
+                            cmsg_data.copy_from(<*mut c_void>::cast::<RawFd>(*iov_base), len as _);
+                            cmsg_data = cmsg_data.add(len as _);
+
+                            ctrl_iov_consumed += 1;
+                        }
+                    }
+                }
+            }
+            debug_assert_eq!(ctrl_consumed, ctrl_to_consume);
+            debug_assert!({ cmsg_data.cast::<u8>() <= unsafe { (cmsg_buf.as_mut_slice() as *mut [u8]).end() } });
+
+            trace!(?msg, "sendmsg()");
+
+            let data_to_consume = {
+                let ret = unsafe { libc::sendmsg(fd, &msg, MSG_DONTWAIT) };
+                match ret.cmp(&0) {
+                    Ordering::Less => {
+                        let e = -ret as c_int;
+                        if e != libc::EWOULDBLOCK {
+                            *err = Some(io::Error::from_raw_os_error(e));
+                            guard.clear_ready_matching(Ready::WRITABLE);
+                        }
+
+                        break;
+                    }
+                    Ordering::Equal => {
+                        *is_closed = true;
+                        break;
+                    }
+                    Ordering::Greater => ret as usize,
+                }
+            };
+
+            let mut data_consumed = 0;
+            let mut data_iov_consumed = 0;
+            for iovec { iov_base, iov_len } in data_buf.iter_mut() {
+                match (*iov_len).cmp(&(data_to_consume - data_consumed)) {
+                    Ordering::Less => {
+                        data_consumed += *iov_len;
+                        data_iov_consumed += 1;
+                    }
+                    Ordering::Equal => {
+                        data_consumed += *iov_len;
+                        data_iov_consumed += 1;
+
+                        break;
+                    }
+                    Ordering::Greater => {
+                        let len = data_to_consume - data_consumed;
+                        data_consumed += len;
+                        *iov_base = unsafe { iov_base.cast::<u8>().add(len).cast::<c_void>() };
+                        *iov_len -= len;
+
+                        break;
+                    }
+                }
+            }
+            debug_assert_eq!(data_consumed, data_to_consume);
+            *data_buf = &mut mem::take(data_buf)[data_iov_consumed..];
+
+            *ctrl_buf = &mut mem::take(ctrl_buf)[ctrl_iov_consumed..];
+            if let Some(consumed) = ctrl_consumed_from_last_iov {
+                let iovec { iov_base, iov_len } = &mut ctrl_buf[0];
+                *iov_base = unsafe { iov_base.cast::<RawFd>().add(consumed).cast() };
+                *iov_len -= consumed * size_of::<RawFd>();
+            }
+
+            written += IoCount { data: data_to_consume, ctrl: ctrl_to_consume as usize }
+        }
+
+        match written {
+            IoCount { data: 0, ctrl: 0 } if let Some(err) = err.take() => {
+                //
+                Poll::Ready(Err(err))
+            }
+            IoCount { data: 0, ctrl: 0 } if *is_closed => {
+                //
+                Poll::Ready(Ok(IoCount { data: 0, ctrl: 0 }))
+            }
+            IoCount { data: 0, ctrl: 0 } if !guard.ready().is_writable() => {
+                debug_assert!(*is_closed);
+                Poll::Ready(Ok(IoCount { data: 0, ctrl: 0 }))
+            }
+
+            written => Poll::Ready(Ok(written)),
         }
     }
 }

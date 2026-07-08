@@ -23,18 +23,16 @@ impl CmsgCursor {
     /// # Safety
     /// TODO
     pub unsafe fn from_ctrl_buf(ctrl_buf: *mut [u8]) -> Self {
-        unsafe {
-            let msg = msghdr {
-                msg_name: null_mut(),
-                msg_namelen: 0,
-                msg_iov: null_mut(),
-                msg_iovlen: 0,
-                msg_control: ctrl_buf.start().cast(),
-                msg_controllen: ctrl_buf.len(),
-                msg_flags: 0,
-            };
-            Self::new(msg)
-        }
+        let msg = msghdr {
+            msg_name: null_mut(),
+            msg_namelen: 0,
+            msg_iov: null_mut(),
+            msg_iovlen: 0,
+            msg_control: ctrl_buf.ptr().cast(),
+            msg_controllen: ctrl_buf.len(),
+            msg_flags: 0,
+        };
+        Self::new(msg)
     }
 
     #[allow(clippy::result_unit_err)]
@@ -90,7 +88,7 @@ pub struct ReadData {
 
 impl ReadData {
     pub fn read_as<T>(self) -> *mut [T] {
-        unsafe { <_>::from_range(self.data.start().cast(), self.data.end().cast()) }
+        unsafe { <_>::from_range(self.data.ptr().cast(), self.data.end().cast()) }
     }
 }
 
@@ -106,8 +104,8 @@ impl<'a, T: Copy> CmsgCursorWriteData<'a, T> {
             if let Some(buf) = self.data.split_at(1)
                 && !self.data.is_null()
             {
-                debug_assert!(buf.start().is_aligned());
-                buf.start().write(val);
+                debug_assert!(buf.ptr().is_aligned());
+                buf.ptr().write(val);
                 self.len += 1;
             } else {
                 self.data = slice_from_raw_parts_mut(null_mut(), 0);
@@ -121,7 +119,7 @@ impl<'a, T: Copy> CmsgCursorWriteData<'a, T> {
             if let Some(buf) = self.data.split_at(1)
                 && !self.data.is_null()
             {
-                buf.start().write_unaligned(val);
+                buf.ptr().write_unaligned(val);
                 self.len += 1;
             } else {
                 self.data = slice_from_raw_parts_mut(null_mut(), 0);
@@ -135,7 +133,7 @@ impl<'a, T: Copy> CmsgCursorWriteData<'a, T> {
             if let Some(buf) = self.data.split_at(val.len())
                 && !self.data.is_null()
             {
-                buf.start().copy_from(val.as_ptr(), val.len());
+                buf.ptr().copy_from(val.as_ptr(), val.len());
                 self.len += val.len();
             } else {
                 self.data = slice_from_raw_parts_mut(null_mut(), 0);

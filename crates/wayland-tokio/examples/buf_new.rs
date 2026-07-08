@@ -1,5 +1,5 @@
 use anyhow::Context;
-use ecs_compositor_core::new::{Buf, Encode, Message, message_header, newid, object};
+use ecs_compositor_core::new::{self, Buf, BufLen, Encode, Message, Request, message, message_header, newid, object};
 use ecs_compositor_tokio::{
     client::Client,
     dispatch::register::{ErrorEvent, List, Obj, ObjErr, ObjMulti},
@@ -22,15 +22,51 @@ async fn main() -> anyhow::Result<()> {
     inner().await
 }
 
+/// Useful for testing purposes as it makes the compositor close the connection from the other side
+const INVALID_WAYLAND_MESSAGE: message<Empty> = message(object((), 0), Empty);
+struct Empty;
+impl Message for Empty {
+    type Interface = ();
+    type Signature = ();
+    type Direction = Request;
+    const VERSION: u32 = 1;
+    const NAME: &'static str = "<empty>";
+    const OPCODE: u16 = 0;
+    const CTRL_LEN: usize = 0;
+}
+
+impl Encode<<Empty as Message>::Signature> for Empty {
+    type Error = new::Error;
+
+    fn check_len(&self) -> ecs_compositor_core::new::BufLen {
+        BufLen::DEFAULT
+    }
+
+    fn encode(&self, _buf: &mut Buf) -> Result<(), Self::Error> {
+        Ok(())
+    }
+}
+
 async fn inner() -> anyhow::Result<()> {
     setup_tracing();
 
     let client = Client::connect_to_sock().context("create wayland socket")?;
 
-    send_get_registry(client.sock()).context("send registry")?;
-
     let wl_display = object(wl_display::wl_display, 1);
     let wl_registry = object(wl_registry::wl_registry, 2);
+
+    info!("sending");
+    client
+        .send((
+            message(
+                wl_display,
+                wl_display::request::get_registry { registry: wl_registry.to_newid() },
+            ),
+            INVALID_WAYLAND_MESSAGE,
+        ))
+        .await?;
+    info!("did send");
+    // send_get_registry(client.sock()).context("send registry")?;
 
     let mut listener = pin!(client.recv(ObjMulti {
         multi: (

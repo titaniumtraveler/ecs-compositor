@@ -53,6 +53,7 @@ impl<const MAX: usize, const LEN: usize> Phasesync<MAX, LEN> {
         self.slow_path(slots, until, commit)
     }
 
+    #[must_use]
     pub fn fast_path(&self, slots: RangeInclusive<Pos<MAX>>) -> bool {
         Self::chunk_iter(slots).map(self.load_chunk_fn()).all(
             |LoadedChunk { chunk, mask, val, .. }| {

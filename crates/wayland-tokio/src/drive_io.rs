@@ -140,7 +140,7 @@ impl Io {
             let data = 'data: {
                 // reset data buf and return whole buf
                 if da.data.is_empty() {
-                    da.data = slice_from_raw_parts_mut(da.buf.start(), 0);
+                    da.data = slice_from_raw_parts_mut(da.buf.ptr(), 0);
 
                     let mut data = da.buf;
                     data.set_len(WAYLAND_MAX_MESSAGE_LEN * 3);
@@ -180,7 +180,7 @@ impl Io {
 
             let mut ctrl_dst = 'fd: {
                 if fd.data.is_empty() {
-                    fd.data = slice_from_raw_parts_mut(fd.buf.start(), 0);
+                    fd.data = slice_from_raw_parts_mut(fd.buf.ptr(), 0);
 
                     break 'fd fd.unused_end();
                 }
@@ -188,8 +188,8 @@ impl Io {
                 let unused = fd.unused_end();
                 if unused.len() < 4 {
                     let data = fd.data;
-                    fd.buf.start().copy_from(data.start(), data.len());
-                    fd.data = slice_from_raw_parts_mut(fd.buf.start(), data.len());
+                    fd.buf.ptr().copy_from(data.ptr(), data.len());
+                    fd.data = slice_from_raw_parts_mut(fd.buf.ptr(), data.len());
                     fd.unused_end()
                 } else {
                     unused
@@ -231,7 +231,7 @@ impl Io {
                                 let fds = ctrl_data.read_as::<RawFd>();
                                 assert!(fds.len() <= ctrl_dst.len());
 
-                                ctrl_dst.start().copy_from(fds.start(), fds.len());
+                                ctrl_dst.ptr().copy_from(fds.ptr(), fds.len());
                                 fd.data.set_len(fd.data.len() + fds.len());
 
                                 ctrl_dst = slice_from_raw_parts_mut(null_mut(), 0);
@@ -470,26 +470,24 @@ where
     T: Debug,
 {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        unsafe {
-            f.debug_struct("Buf")
-                .field(
-                    "buf",
-                    &format_args!(
-                        "[{addr:?},{len}]",
-                        addr = self.buf.start(),
-                        len = self.buf.len()
-                    ),
-                )
-                .field(
-                    "data",
-                    &format_args!(
-                        "[{addr:?},{len}]",
-                        addr = self.data.start(),
-                        len = self.data.len()
-                    ),
-                )
-                .finish()
-        }
+        f.debug_struct("Buf")
+            .field(
+                "buf",
+                &format_args!(
+                    "[{addr:?},{len}]",
+                    addr = self.buf.ptr(),
+                    len = self.buf.len()
+                ),
+            )
+            .field(
+                "data",
+                &format_args!(
+                    "[{addr:?},{len}]",
+                    addr = self.data.ptr(),
+                    len = self.data.len()
+                ),
+            )
+            .finish()
     }
 }
 
@@ -515,7 +513,7 @@ impl<T> RingBuf<T> {
 
     #[allow(unused)]
     fn unused_start(&self) -> *mut [T] {
-        unsafe { <*mut [T]>::from_range(self.buf.start(), self.data.start()) }
+        unsafe { <*mut [T]>::from_range(self.buf.ptr(), self.data.ptr()) }
     }
 
     fn unused_end(&self) -> *mut [T] {

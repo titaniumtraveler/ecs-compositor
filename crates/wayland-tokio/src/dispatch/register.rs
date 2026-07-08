@@ -4,7 +4,7 @@ use ecs_compositor_core::{
     new::{self, Buf, BufLen, Decode, Event, Interface, InterfaceError, Message, Opcodes, object},
 };
 use std::{convert::Infallible, marker::PhantomData};
-use tracing::{error, info, instrument};
+use tracing::{error, instrument};
 
 pub trait RegisterListeners<'a> {
     fn register_obj_list(&mut self) -> impl Iterator<Item = object<()>>;

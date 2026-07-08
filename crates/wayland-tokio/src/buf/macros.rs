@@ -33,15 +33,15 @@ macro_rules! gen_bitfield {
 
         #[allow(unused)]
         #[derive(Debug)]
-        struct Fields {
+        pub struct Fields {
             $(
-                $name: $crate::buf::macros::Bitfield,
+                pub $name: $crate::buf::macros::Bitfield,
             )*
         }
 
         impl $ty_name {
             #[allow(dead_code, unused_assignments)]
-            const FIELDS: Fields = {
+            pub const FIELDS: Fields = {
                 let mut offset: u32 = 0;
 
                 gen_bitfield!{@unwrap_block $const}

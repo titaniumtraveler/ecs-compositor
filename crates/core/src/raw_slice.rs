@@ -1,11 +1,67 @@
-use std::ptr::{NonNull, slice_from_raw_parts, slice_from_raw_parts_mut};
+use std::{
+    any::type_name,
+    mem::size_of,
+    ptr::{NonNull, slice_from_raw_parts, slice_from_raw_parts_mut},
+};
 
-pub trait RawSliceExt: Sized {
+pub trait PtrExt: Copy {
+    type CastPtr<U>: PtrExt;
+    type Slice: RawSliceExt;
+    type Inner;
+    fn addr(self) -> usize;
+    fn cast<U>(self) -> Self::CastPtr<U>;
+}
+
+impl<T> PtrExt for *const T {
+    type CastPtr<U> = *const U;
+    type Inner = T;
+    type Slice = *const [T];
+
+    fn addr(self) -> usize {
+        self.addr()
+    }
+
+    fn cast<U>(self) -> Self::CastPtr<U> {
+        self as *mut U
+    }
+}
+
+impl<T> PtrExt for *mut T {
+    type CastPtr<U> = *mut U;
+    type Inner = T;
+    type Slice = *mut [T];
+
+    fn addr(self) -> usize {
+        self.addr()
+    }
+
+    fn cast<U>(self) -> Self::CastPtr<U> {
+        self as *mut U
+    }
+}
+
+impl<T> PtrExt for NonNull<T> {
+    type CastPtr<U> = NonNull<U>;
+    type Slice = NonNull<[T]>;
+    type Inner = T;
+
+    fn addr(self) -> usize {
+        self.addr().get()
+    }
+
+    fn cast<U>(self) -> Self::CastPtr<U> {
+        self.cast()
+    }
+}
+
+pub trait RawSliceExt: Sized + Copy {
     type T;
-    type Thin;
+    type Ptr: PtrExt<Inner = Self::T>;
+    type CastSlice<U>: RawSliceExt<Ptr = <Self::Ptr as PtrExt>::CastPtr<U>>;
     type Array<const LEN: usize>;
 
-    /// helper function exclusively to be able to reuse `split_at()`
+    fn from_parts(data: Self::Ptr, len: usize) -> Self;
+
     fn len(&self) -> usize;
 
     /// # Safety
@@ -41,35 +97,56 @@ pub trait RawSliceExt: Sized {
 
     fn split_arr<const LEN: usize>(&mut self) -> Option<Self::Array<LEN>>;
 
-    /// # Safety
-    ///
-    /// Should actually be always safe. Basically just discards metadata
-    unsafe fn start(&self) -> Self::Thin;
+    fn ptr(&self) -> Self::Ptr;
 
     /// # Safety
     ///
     /// See safety guaranties of `ptr::add()`
-    unsafe fn end(&self) -> Self::Thin;
+    unsafe fn end(&self) -> Self::Ptr;
 
     /// # Safety
     ///
     /// - start <= end
-    unsafe fn from_range(start: Self::Thin, end: Self::Thin) -> Self;
+    unsafe fn from_range(start: Self::Ptr, end: Self::Ptr) -> Self;
+
+    fn cast_slice<T>(self) -> Self::CastSlice<T> {
+        debug_assert!(self.ptr().addr().is_multiple_of(align_of::<T>()));
+        let ptr = self.ptr().cast::<T>();
+
+        debug_assert!(
+            (self.len() * size_of::<Self::T>()).is_multiple_of(size_of::<T>()),
+            "<{Self}>::cast_slice::<{T}>():\n\
+            \tself.len() = {}\n\
+            \tsize_of::<Self::T>() = {}\n\
+            \tsize_of::<T>() = {}\
+        ",
+            self.len(),
+            size_of::<Self::T>(),
+            size_of::<T>(),
+            Self = type_name::<Self>(),
+            T = type_name::<T>(),
+        );
+        let len = self.len() * size_of::<Self::T>() / size_of::<T>();
+
+        <Self::CastSlice<T>>::from_parts(ptr, len)
+    }
 }
 
 impl<T> RawSliceExt for *const [T] {
     type T = T;
-    type Thin = *const T;
+    type Ptr = *const T;
+    type CastSlice<U> = *const [U];
     type Array<const LEN: usize> = *const [T; LEN];
 
+    fn from_parts(data: Self::Ptr, len: usize) -> Self {
+        slice_from_raw_parts(data, len)
+    }
     fn len(&self) -> usize {
         <*const [T]>::len(*self)
     }
 
     unsafe fn set_len(&mut self, len: usize) {
-        unsafe {
-            *self = slice_from_raw_parts(self.start(), len);
-        }
+        *self = slice_from_raw_parts(self.ptr(), len);
     }
 
     unsafe fn split_at_unchecked(&mut self, len: usize) -> Self {
@@ -80,15 +157,15 @@ impl<T> RawSliceExt for *const [T] {
         }
     }
 
-    unsafe fn start(&self) -> Self::Thin {
+    fn ptr(&self) -> Self::Ptr {
         self.cast()
     }
 
-    unsafe fn end(&self) -> Self::Thin {
+    unsafe fn end(&self) -> Self::Ptr {
         unsafe { self.cast::<T>().add(self.len()) }
     }
 
-    unsafe fn from_range(start: Self::Thin, end: Self::Thin) -> Self {
+    unsafe fn from_range(start: Self::Ptr, end: Self::Ptr) -> Self {
         unsafe { slice_from_raw_parts(start, end.offset_from_unsigned(start)) }
     }
 
@@ -97,24 +174,27 @@ impl<T> RawSliceExt for *const [T] {
             let slice = self.split_at(LEN)?;
             debug_assert_eq!(slice.len(), LEN);
 
-            Some(self.start().cast())
+            Some(self.ptr().cast())
         }
     }
 }
 
 impl<T> RawSliceExt for *mut [T] {
     type T = T;
-    type Thin = *mut T;
+    type Ptr = *mut T;
+    type CastSlice<U> = *mut [U];
     type Array<const LEN: usize> = *mut [T; LEN];
+
+    fn from_parts(data: Self::Ptr, len: usize) -> Self {
+        slice_from_raw_parts_mut(data, len)
+    }
 
     fn len(&self) -> usize {
         <*mut [T]>::len(*self)
     }
 
     unsafe fn set_len(&mut self, len: usize) {
-        unsafe {
-            *self = slice_from_raw_parts_mut(self.start(), len);
-        }
+        *self = slice_from_raw_parts_mut(self.ptr(), len);
     }
 
     unsafe fn split_at_unchecked(&mut self, len: usize) -> Self {
@@ -125,15 +205,15 @@ impl<T> RawSliceExt for *mut [T] {
         }
     }
 
-    unsafe fn start(&self) -> Self::Thin {
+    fn ptr(&self) -> Self::Ptr {
         self.cast()
     }
 
-    unsafe fn end(&self) -> Self::Thin {
+    unsafe fn end(&self) -> Self::Ptr {
         unsafe { self.cast::<T>().add(self.len()) }
     }
 
-    unsafe fn from_range(start: Self::Thin, end: Self::Thin) -> Self {
+    unsafe fn from_range(start: Self::Ptr, end: Self::Ptr) -> Self {
         unsafe { slice_from_raw_parts_mut(start, end.offset_from_unsigned(start)) }
     }
 
@@ -149,17 +229,22 @@ impl<T> RawSliceExt for *mut [T] {
 
 impl<T> RawSliceExt for NonNull<[T]> {
     type T = T;
-    type Thin = NonNull<T>;
+    type Ptr = NonNull<T>;
+    type CastSlice<U> = NonNull<[U]>;
     type Array<const LEN: usize> = NonNull<[T; LEN]>;
 
+    fn from_parts(data: Self::Ptr, len: usize) -> Self {
+        // SAFETY: `self.ptr` is already NonNull, therefore the derived slice is NonNull too!
+        unsafe { NonNull::new_unchecked(slice_from_raw_parts_mut(data.as_ptr(), len)) }
+    }
     fn len(&self) -> usize {
         <NonNull<[T]>>::len(*self)
     }
 
     unsafe fn set_len(&mut self, len: usize) {
         unsafe {
-            // SAFETY: `self.start` is already NonNull, therefore the derived slice is NonNull too!
-            *self = NonNull::new_unchecked(slice_from_raw_parts_mut(self.start().as_ptr(), len));
+            // SAFETY: `self.ptr` is already NonNull, therefore the derived slice is NonNull too!
+            *self = NonNull::new_unchecked(slice_from_raw_parts_mut(self.ptr().as_ptr(), len));
         }
     }
 
@@ -178,15 +263,15 @@ impl<T> RawSliceExt for NonNull<[T]> {
         }
     }
 
-    unsafe fn start(&self) -> Self::Thin {
+    fn ptr(&self) -> Self::Ptr {
         self.cast()
     }
 
-    unsafe fn end(&self) -> Self::Thin {
+    unsafe fn end(&self) -> Self::Ptr {
         unsafe { self.cast::<T>().add(self.len()) }
     }
 
-    unsafe fn from_range(start: Self::Thin, end: Self::Thin) -> Self {
+    unsafe fn from_range(start: Self::Ptr, end: Self::Ptr) -> Self {
         unsafe {
             // SAFETY: `start` is already guarantied to be `NonNull<T>`
             NonNull::new_unchecked(slice_from_raw_parts_mut(
@@ -202,7 +287,7 @@ impl<T> RawSliceExt for NonNull<[T]> {
             let slice = self.split_at(LEN)?;
             debug_assert_eq!(slice.len(), LEN);
 
-            Some(self.start().cast())
+            Some(self.ptr().cast())
         }
     }
 }

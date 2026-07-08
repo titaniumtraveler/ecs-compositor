@@ -348,7 +348,7 @@ pub(super) struct Bufs {
 impl Bufs {
     fn read_slices(
         &mut self,
-        buf: RecvRef,
+        buf: RecvRef<'_>,
         data_len: usize,
         ctrl_len: usize,
         allow_split: bool,
