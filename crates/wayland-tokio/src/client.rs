@@ -4,10 +4,16 @@ use crate::{
         recv::{RecvBuf, RecvHandle, RecvState},
         send::{MessageList, SendBuf},
     },
-    dispatch::{CallbackState, ClientId, Dispatch, GetDispatchClient, Listener, register::RegisterListeners},
+    dispatch::{
+        CallbackState, ClientId, Dispatch, GetDispatchClient, Listener,
+        register::{IntoRegisterListeners, RegisterListeners},
+    },
     msg_io::cmsg_cursor::{self, CmsgCursor},
 };
-use ecs_compositor_core::{RawSliceExt, new::Event};
+use ecs_compositor_core::{
+    RawSliceExt,
+    new::{Event, Request},
+};
 use futures::future::poll_fn;
 use libc::{
     CMSG_DATA, CMSG_FIRSTHDR, CMSG_LEN, CMSG_SPACE, MSG_DONTWAIT, SCM_RIGHTS, SOL_SOCKET, c_int, c_uint, cmsghdr,
@@ -82,11 +88,14 @@ impl Client {
         self.0.sock.get_ref()
     }
 
-    pub fn recv<'a, C: RegisterListeners<'a, Direction = Event> + Clone>(&'a self, listener: C) -> Listener<'a, C> {
-        Listener::new(self, listener)
+    pub fn recv<'a, C: IntoRegisterListeners<'a, Event, Listener: Clone>>(
+        &'a self,
+        listener: C,
+    ) -> Listener<'a, C::Listener> {
+        Listener::new(self, listener.into_register_listeners())
     }
 
-    pub async fn send<M: MessageList>(&self, msgs: impl Borrow<M>) -> io::Result<()>
+    pub async fn send<M: MessageList<Direction = Request>>(&self, msgs: impl Borrow<M>) -> io::Result<()>
     where
         M::Error: std::error::Error + Send + Sync + 'static,
     {

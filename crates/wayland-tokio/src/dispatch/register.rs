@@ -43,7 +43,7 @@ impl<'a, T: RegisterListeners<'a>> ClientCallback for T {
     }
 }
 
-#[instrument(skip_all, fields(?hdr, list = ?std::any::type_name_of_val(list), dir = ?std::any::type_name::<Dir>()), ret)]
+#[instrument(level = "trace", skip_all, fields(?hdr, list = ?std::any::type_name_of_val(list), dir = ?std::any::type_name::<Dir>()), ret)]
 fn should_include_res<'a, List, Opcodes, Dir>(
     list: &mut List,
     hdr: message_header,
@@ -491,6 +491,29 @@ macro_rules! impl_obj_multi {
                     .expect("caller has to guarantee that it is *actually* one of these listeners")
             }
         }
+
+        impl<'a, $T0, $($T_,)* Dir> IntoRegisterListeners<'a, Dir> for ($T0, $($T_,)*)
+        where
+            ObjMulti<($T0::Listener, $($T_::Listener,)*)>: RegisterListeners<'a, Direction = Dir>,
+            $T0: IntoRegisterListeners<'a, Dir>,
+        $(
+            $T_: IntoRegisterListeners<'a, Dir>,
+        )*
+        {
+            type Listener = ObjMulti<($T0::Listener, $($T_::Listener,)*)>;
+
+            fn into_register_listeners(self) -> Self::Listener {
+                ObjMulti {
+                    multi: (
+                        self.$idx0.into_register_listeners(),
+                    $(
+                        self.$idx_.into_register_listeners(),
+                    )*
+                    ),
+                    is_initial: true,
+                }
+            }
+        }
     };
 }
 
@@ -566,3 +589,90 @@ macro_rules! impl_opcode_list {
 }
 
 tuples! { impl_opcode_list }
+
+pub trait IntoRegisterListeners<'a, Dir> {
+    type Listener: RegisterListeners<'a, Direction = Dir>;
+    fn into_register_listeners(self) -> Self::Listener;
+}
+
+impl<'a, I: Interface + Opcodes<Dir>, Dir> IntoRegisterListeners<'a, Dir> for object<I>
+where
+    Self: ObjList,
+    <Self as ObjList>::Interface: Opcodes<Dir>,
+    <<Self as ObjList>::Interface as Opcodes<Dir>>::List: OpcodeList<'a>,
+{
+    type Listener = Obj<Self, Dir>;
+
+    fn into_register_listeners(self) -> Self::Listener {
+        Obj { list: self, _marker: PhantomData }
+    }
+}
+impl<'a, const N: usize, I: Interface + Opcodes<Dir>, Dir> IntoRegisterListeners<'a, Dir> for [object<I>; N]
+where
+    Self: ObjList,
+    <Self as ObjList>::Interface: Opcodes<Dir>,
+    <<Self as ObjList>::Interface as Opcodes<Dir>>::List: OpcodeList<'a>,
+{
+    type Listener = Obj<Self, Dir>;
+
+    fn into_register_listeners(self) -> Self::Listener {
+        Obj { list: self, _marker: PhantomData }
+    }
+}
+impl<'a, I: Interface + Opcodes<Dir>, Dir> IntoRegisterListeners<'a, Dir> for &mut [object<I>]
+where
+    Self: ObjList,
+    <Self as ObjList>::Interface: Opcodes<Dir>,
+    <<Self as ObjList>::Interface as Opcodes<Dir>>::List: OpcodeList<'a>,
+{
+    type Listener = Obj<Self, Dir>;
+
+    fn into_register_listeners(self) -> Self::Listener {
+        Obj { list: self, _marker: PhantomData }
+    }
+}
+
+impl<'a, List, Opcodes, Dir> IntoRegisterListeners<'a, Dir> for ObjOpcodes<List, Opcodes, Dir>
+where
+    Self: RegisterListeners<'a, Direction = Dir>,
+{
+    type Listener = Self;
+    fn into_register_listeners(self) -> Self::Listener {
+        self
+    }
+}
+impl<'a, List, ObjIds> IntoRegisterListeners<'a, Event> for ObjErr<List, ObjIds>
+where
+    Self: RegisterListeners<'a, Direction = Event>,
+{
+    type Listener = Self;
+    fn into_register_listeners(self) -> Self::Listener {
+        self
+    }
+}
+
+pub trait RecvObjectExt: Sized + ObjList {
+    type Interface: Interface;
+    fn opcodes<Opcodes, Dir>(self) -> ObjOpcodes<Self, Opcodes, Dir> {
+        ObjOpcodes { list: self, _marker: PhantomData }
+    }
+    fn error(self) -> ObjErr<object<wl_display::wl_display>, Self> {
+        RecvObjectExt::error_from(object(wl_display::wl_display, 1), self)
+    }
+    fn error_from<List>(self, list: List) -> ObjErr<Self, List>
+    where
+        Self: RecvObjectExt<Interface = wl_display::wl_display>,
+    {
+        ObjErr { list: self, object_ids: list }
+    }
+}
+
+impl<I: Interface> RecvObjectExt for object<I> {
+    type Interface = I;
+}
+impl<const N: usize, I: Interface> RecvObjectExt for [object<I>; N] {
+    type Interface = I;
+}
+impl<I: Interface> RecvObjectExt for &mut [object<I>] {
+    type Interface = I;
+}

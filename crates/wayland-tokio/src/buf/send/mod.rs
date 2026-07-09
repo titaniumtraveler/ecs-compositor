@@ -702,16 +702,27 @@ macro_rules! tuples {
     };
 }
 
-pub trait MessageList: Encode + Sized {}
+pub trait MessageList: Encode + Sized {
+    type Direction;
+}
+impl<M> MessageList for message<M>
+where
+    M: Message + Encode<M::Signature, Error: From<ecs_compositor_core::new::Error>>,
+{
+    type Direction = M::Direction;
+}
+
 macro_rules! impl_message_list {
-    ($($M_:ident,)+) => {
-        impl<$($M_,)+> MessageList for ($(message<$M_>,)+)
+    ($M01:ident, $($M_:ident,)*) => {
+        impl<$M01, $($M_,)*> MessageList for (message<$M01>, $(message<$M_>,)*)
         where
             Self: Encode,
+            $M01: Message,
         $(
-            $M_: Message,
-        )+
+            $M_: Message<Direction = $M01::Direction>,
+        )*
         {
+            type Direction = $M01::Direction;
         }
     };
 }

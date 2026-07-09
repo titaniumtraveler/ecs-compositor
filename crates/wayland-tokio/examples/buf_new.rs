@@ -2,7 +2,7 @@ use anyhow::Context;
 use ecs_compositor_core::new::{self, Buf, BufLen, Encode, Message, Request, message, message_header, newid, object};
 use ecs_compositor_tokio::{
     client::Client,
-    dispatch::register::{ErrorEvent, List, Obj, ObjErr, ObjMulti},
+    dispatch::register::{ErrorEvent, List, Obj, ObjErr, ObjMulti, RecvObjectExt},
 };
 use ecs_helpers::{
     protocols::new::protocols::wayland::{wl_display, wl_registry},
@@ -66,15 +66,8 @@ async fn inner() -> anyhow::Result<()> {
         ))
         .await?;
     info!("did send");
-    // send_get_registry(client.sock()).context("send registry")?;
 
-    let mut listener = pin!(client.recv(ObjMulti {
-        multi: (
-            Obj { list: wl_registry, _marker: PhantomData },
-            ObjErr { list: wl_display, object_ids: wl_display },
-        ),
-        is_initial: true,
-    }));
+    let mut listener = pin!(client.recv((wl_registry, wl_display.error())));
 
     info!("info");
     while let Some(msgs) = listener.as_mut().recv().await.context("listener.recv")? {
@@ -88,37 +81,5 @@ async fn inner() -> anyhow::Result<()> {
     }
 
     println!("[EXIT]");
-    Ok(())
-}
-
-fn send_get_registry(mut sock: &UnixStream) -> io::Result<()> {
-    let display = object(wl_display::wl_display, 1);
-    let registry = newid(wl_registry::wl_registry, 2);
-
-    let mut data = [0u32; 0x1000];
-    let data: *mut [u32] = &mut data;
-    let ctrl_buf: *mut [RawFd] = &mut [];
-    let buf = &mut Buf { data, ctrl: ctrl_buf };
-
-    let msg = wl_display::request::get_registry { registry };
-    let datalen = <message_header>::LEN + msg.check_len();
-    let hdr = message_header {
-        object_id: display,
-        datalen: datalen.data as u16 * 4,
-        opcode: wl_display::request::get_registry::OPCODE,
-    };
-
-    hdr.encode(buf)?;
-    msg.encode(buf)?;
-    message_header { object_id: object((), 0), datalen: <message_header>::LEN.data as u16 * 4, opcode: 0 }
-        .encode(buf)?;
-
-    sock.write_all(unsafe {
-        &*ptr::slice_from_raw_parts(
-            data.cast::<u8>(),
-            (datalen + <message_header>::LEN).data * 4,
-        )
-    })?;
-
     Ok(())
 }
