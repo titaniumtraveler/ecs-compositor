@@ -5,6 +5,18 @@ use std::{
 
 #[macro_export]
 macro_rules! dbg_u64 {
+    ($val:expr) => {{
+        let val = $val;
+        {
+            let val = val.to_be_bytes();
+            $crate::__reexports::tracing::info!(
+                value = %$crate::tracing::dbg_u64::FmtVal::new( 0x00, &val[0..4], 0..=63 ),
+                value = %$crate::tracing::dbg_u64::FmtVal::new( 0x20, &val[4..8], 0..=63 ),
+                expr = %stringify!($val),
+            );
+        }
+        val
+    }};
     ($val:expr, $range:expr) => {{
         let val = $val;
         {
@@ -64,7 +76,7 @@ impl Display for FmtVal<'_> {
                 }
 
                 {
-                    let val = val & (1 << bit_index) >> bit_index;
+                    let val = (val & (1 << bit_index)) >> bit_index;
                     let (color, reset) = match val {
                         _ if !color => ("\x1b[38:2:59:56:50m", "\x1b[m"),
                         0 => ("\x1b[31m", "\x1b[m"),

@@ -5,6 +5,11 @@ pub mod dbg_u64;
 
 pub fn setup_tracing() {
     tracing_subscriber::registry()
+        // .with(
+        //     console_subscriber::ConsoleLayer::builder()
+        //         .server_addr(([127, 0, 0, 1], 5555))
+        //         .spawn(),
+        // )
         .with(
             tracing_subscriber::fmt::layer()
                 .with_ansi(true)

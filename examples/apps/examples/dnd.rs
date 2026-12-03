@@ -18,13 +18,13 @@ use ecs_compositor_tokio::{
     new_id,
 };
 use itertools::Itertools;
-use libc::{MADV_POPULATE_READ, MAP_ANON, MAP_FILE, MAP_SHARED, MFD_CLOEXEC, PROT_READ, PROT_WRITE};
+use libc::{MAP_SHARED, MFD_CLOEXEC, PROT_READ, PROT_WRITE};
 // use libc::copy_file_range;
 use std::{
     convert::Infallible,
     fs::File,
     io,
-    os::fd::{AsRawFd, IntoRawFd, RawFd},
+    os::fd::{AsRawFd, RawFd},
     ptr,
     sync::Arc,
     time::Duration,
@@ -525,7 +525,7 @@ impl<Conn: ClientHandle> memfd_buffer<Conn> {
                 addr
             };
             let buf = self.map_buf()?;
-            let dst = buf.start();
+            let dst = buf.ptr();
 
             info!(?src, ?dst, "start writing buffer");
             for offset in 0..(self.size.in_pixels() as usize) {

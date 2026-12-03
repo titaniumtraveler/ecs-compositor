@@ -68,3 +68,9 @@ impl<const LEN: usize, T> Queue<LEN, T> {
         }
     }
 }
+
+impl<const LEN: usize, T> Drop for Queue<LEN, T> {
+    fn drop(&mut self) {
+        while self.pop().is_some() {}
+    }
+}

@@ -34,6 +34,7 @@ dependencies = [
  "ecs-compositor-codegen",
  "ecs-compositor-core",
  "ecs-compositor-tokio",
+ "ecs-helpers",
  "futures",
  "itertools",
  "libc",
@@ -614,6 +615,7 @@ name = "ecs-helpers"
 version = "0.1.0"
 dependencies = [
  "bitflags",
+ "console-subscriber",
  "ecs-compositor-codegen",
  "ecs-compositor-core",
  "nu-ansi-term",

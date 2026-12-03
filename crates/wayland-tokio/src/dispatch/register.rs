@@ -3,7 +3,10 @@ use ecs_compositor_core::{
     message_header,
     new::{self, Buf, BufLen, Decode, Event, Interface, InterfaceError, Message, Opcodes, object},
 };
-use std::{convert::Infallible, marker::PhantomData};
+use std::{
+    fmt::{self, Debug},
+    marker::PhantomData,
+};
 use tracing::{error, instrument};
 
 pub trait RegisterListeners<'a> {
@@ -91,10 +94,24 @@ pub struct ErrorInvalidOpcode {
     pub expected_one_of: &'static str,
 }
 
-#[derive(Debug, Clone)]
 pub struct Obj<L, Dir> {
     pub list: L,
     pub _marker: PhantomData<Dir>,
+}
+
+impl<L: Clone, Dir> Clone for Obj<L, Dir> {
+    fn clone(&self) -> Self {
+        Self { list: self.list.clone(), _marker: PhantomData }
+    }
+}
+
+impl<L: Debug, Dir> Debug for Obj<L, Dir> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Obj")
+            .field("list", &self.list)
+            .field("_marker", &self._marker)
+            .finish()
+    }
 }
 
 pub trait ObjList {
@@ -174,10 +191,24 @@ where
     }
 }
 
-#[derive(Debug, Clone)]
 pub struct ObjOpcodes<List, Opcodes, Dir> {
     pub list: List,
     pub _marker: PhantomData<(Opcodes, Dir)>,
+}
+
+impl<List: Debug, Opcodes, Dir> Debug for ObjOpcodes<List, Opcodes, Dir> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ObjOpcodes")
+            .field("list", &self.list)
+            .field("_marker", &self._marker)
+            .finish()
+    }
+}
+
+impl<List: Clone, Opcodes, Dir> Clone for ObjOpcodes<List, Opcodes, Dir> {
+    fn clone(&self) -> Self {
+        Self { list: self.list.clone(), _marker: PhantomData }
+    }
 }
 
 impl<'a, List, Opcodes, Dir> RegisterListeners<'a> for ObjOpcodes<List, Opcodes, Dir>
@@ -538,7 +569,9 @@ macro_rules! impl_opcode_list {
             $T0: Message + Decode<'a, $T0::Signature>,
         $(
             $T_: Message<Direction = $T0::Direction, Interface = $T0::Interface>,
-            $T_: Decode<'a, $T_::Signature, Error = <$T0 as Decode<'a, $T0::Signature>>::Error>,
+            // $T_: Decode<'a, $T_::Signature, Error = <$T0 as Decode<'a, $T0::Signature>>::Error>,
+            $T_: Decode<'a, $T_::Signature>,
+            $T0::Error: From<<$T_ as Decode<'a, $T_::Signature>>::Error>,
         )*
         {
             type Interface = $T0::Interface;
@@ -580,7 +613,7 @@ macro_rules! impl_opcode_list {
 
                 parse::<$T0, _, _>(hdr, handle, Self::Output::$L0)
                 $(
-                    .or_else(|| parse::<$T_, _, _>(hdr, handle, Self::Output::$L_))
+                    .or_else(|| parse::<$T_, _, _>(hdr, handle, Self::Output::$L_).map(|res|res.map_err(Into::into)))
                 )*
                     .expect("caller has to guarantee that it is *actually* one of these opcodes")
             }

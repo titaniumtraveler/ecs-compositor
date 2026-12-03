@@ -39,7 +39,7 @@ impl Encode<<Empty as Message>::Signature> for Empty {
     type Error = new::Error;
 
     fn check_len(&self) -> ecs_compositor_core::new::BufLen {
-        BufLen::DEFAULT
+        BufLen::EMPTY
     }
 
     fn encode(&self, _buf: &mut Buf) -> Result<(), Self::Error> {

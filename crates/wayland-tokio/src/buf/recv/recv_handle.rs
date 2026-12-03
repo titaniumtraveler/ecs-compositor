@@ -13,7 +13,7 @@ use std::{
     os::fd::RawFd,
     ptr::slice_from_raw_parts_mut,
 };
-use tracing::{info, info_span};
+use tracing::{info, info_span, instrument};
 
 pub struct RecvHandle<'buf> {
     pub(crate) buf: &'buf RecvBuf,
@@ -260,7 +260,10 @@ pub struct CursorOwned<'a> {
 
 impl<'a> CursorOwned<'a> {
     pub fn is_empty(&self) -> bool {
-        self.offset.data == self.handle.span.data_len && self.offset.ctrl == self.handle.span.ctrl_len
+        const TRUE_: bool = true;
+        TRUE_
+            && self.offset.data == self.handle.span.data + self.handle.span.data_len
+            && self.offset.ctrl == self.handle.span.ctrl + self.handle.span.ctrl_len
     }
 
     fn msg(
@@ -293,6 +296,7 @@ impl<'a> CursorOwned<'a> {
     pub fn peek_buf(&mut self, buf_len: BufLen) -> Option<new::Buf> {
         self.handle.peek_buf(self.offset, buf_len.into()).map(Into::into)
     }
+    #[instrument(level = "trace", fields(handle = ?self.handle, offset = ?self.offset, span = ?self.handle.span, buf_len = ?Len::from(buf_len)), skip_all, ret)]
     pub fn read_buf(&mut self, buf_len: BufLen) -> Result<new::Buf, new::Error> {
         let len = buf_len.into();
         let buf = self
@@ -301,8 +305,9 @@ impl<'a> CursorOwned<'a> {
             .ok_or_else(|| new::Error::TooShort {
                 expected: buf_len,
                 actual: Len {
-                    data: self.handle.span.data_len - self.offset.data,
-                    ctrl: self.handle.span.ctrl - self.offset.ctrl,
+                    //
+                    data: self.handle.span.data_len - (self.offset.data - self.handle.span.data),
+                    ctrl: self.handle.span.ctrl_len - (self.offset.ctrl - self.handle.span.ctrl),
                 }
                 .into(),
             })?
@@ -346,6 +351,7 @@ impl Drop for RecvHandle<'_> {
         )
         .entered();
 
+        info!("dropping handle");
         let RecvHandle { buf, from, free: new_value, span: _ } = &self;
         let SharedState { wait, free } = &self.buf.shared;
         let mut value = Info(0);

@@ -4,7 +4,7 @@ use crate::buf::{
 };
 use ecs_compositor_core::{
     RawSliceExt,
-    new::{Buf, BufLen, Encode, Message, message},
+    new::{Buf, BufLen, Encode, Message, message, message_header, object},
 };
 use libc::iovec;
 use phasesync::{CarryingAdd, FreeReturn, chunk_iter::ChunkInfo, helpers::try_while};
@@ -142,6 +142,7 @@ pub struct SendWakers {
     pub waiting_on_flush: VecDeque<(Info, Waker)>,
 }
 
+#[derive(Debug)]
 pub struct Handle<'a> {
     buf: &'a SendBuf,
     from: Pos,
@@ -154,7 +155,7 @@ impl Handle<'_> {
         let BufSpan { data, data_len, ctrl, ctrl_len, count: _ } = self.span;
         Buf {
             data: self.buf.data_slice(data as _, data_len as _).cast_slice(),
-            ctrl: self.buf.ctrl_slice(ctrl as _, ctrl_len as _).cast_slice(),
+            ctrl: self.buf.ctrl_slice(ctrl as _, ctrl_len as _),
         }
     }
 }
@@ -191,11 +192,12 @@ impl From<BufLen> for Len {
 }
 
 impl SendBuf {
-    pub fn poll_acquire(&self, size: impl Into<Len>, cx: &mut Context<'_>) -> Poll<Handle<'_>> {
-        let size = size.into();
+    #[instrument(level = "trace", skip(self), ret)]
+    pub fn poll_acquire(&self, size: Len, cx: &mut Context<'_>) -> Poll<Handle<'_>> {
         match self.acquire(size) {
             Some(handle) => Poll::Ready(handle),
             None => {
+                trace!(?size, "waiting on buffer");
                 self.wakers.lock().unwrap().waiting_on_buf.push_back((size, cx.waker().clone()));
                 Poll::Pending
             }
@@ -337,8 +339,8 @@ impl SendBuf {
                     false => 0,
                 },
                 data_len: size.data as usize,
-                ctrl: match data_wrap.is_none() {
-                    true => old_acquire.data() as usize,
+                ctrl: match ctrl_wrap.is_none() {
+                    true => old_acquire.ctrl() as usize,
                     false => 0,
                 },
                 ctrl_len: size.ctrl as usize,
@@ -424,8 +426,13 @@ impl SendBuf {
     fn data_iovec(&self, data: u32, data_len: u32) -> iovec {
         slice_into_iovec(self.data_slice(data, data_len))
     }
-    fn ctrl_slice(&self, ctrl: u16, ctrl_len: u16) -> *mut [u8] {
-        unsafe { ptr::slice_from_raw_parts_mut(self.ctrl.get().cast::<u8>().add(ctrl as _), ctrl_len as _) }
+    fn ctrl_slice(&self, ctrl: u16, ctrl_len: u16) -> *mut [RawFd] {
+        unsafe {
+            ptr::slice_from_raw_parts_mut(
+                self.ctrl.get().cast::<RawFd>().add(ctrl as _),
+                ctrl_len as _,
+            )
+        }
     }
     fn ctrl_iovec(&self, ctrl: u16, ctrl_len: u16) -> iovec {
         slice_into_iovec(self.ctrl_slice(ctrl, ctrl_len))
@@ -502,7 +509,7 @@ impl SendBuf {
             }
         };
 
-        let mut ctrl = match commit.ctrl().cmp(&free.ctrl()) {
+        let mut ctrl = match free.ctrl().cmp(&commit.ctrl()) {
             Ordering::Equal => &mut ctrl_buf[..0],
 
             // .. free °°° commit ..
@@ -563,7 +570,7 @@ impl SendBuf {
                     None => {
                         let len = commit.data() - free.data();
                         debug_assert!(data <= len);
-                        commit.data() + data
+                        free.data() + data
                     }
                     // °° commit ... free °° wrap ..
                     Some(wrap) => {
@@ -586,7 +593,7 @@ impl SendBuf {
                     None => {
                         let len = commit.ctrl() - free.ctrl();
                         debug_assert!(ctrl <= len);
-                        commit.ctrl() + ctrl
+                        free.ctrl() + ctrl
                     }
                     // °° commit ... free °° wrap ..
                     Some(wrap) => {
@@ -609,6 +616,7 @@ impl SendBuf {
                     .with_slot_pos(commit.slot_pos())
                     .with_data(new_data)
                     .with_ctrl(new_ctrl);
+                trace!(?free, ?new_free, "new free");
                 self.shared.free.store(new_free.0, Release);
             }
         }
@@ -714,12 +722,12 @@ where
 
 macro_rules! impl_message_list {
     ($M01:ident, $($M_:ident,)*) => {
-        impl<$M01, $($M_,)*> MessageList for (message<$M01>, $(message<$M_>,)*)
+        impl<$M01, $($M_,)*> MessageList for ($M01, $($M_,)*)
         where
             Self: Encode,
-            $M01: Message,
+            $M01: MessageList,
         $(
-            $M_: Message<Direction = $M01::Direction>,
+            $M_: MessageList<Direction = $M01::Direction>,
         )*
         {
             type Direction = $M01::Direction;
@@ -727,3 +735,55 @@ macro_rules! impl_message_list {
     };
 }
 tuples! { impl_message_list }
+
+#[allow(non_camel_case_types)]
+pub struct messages<I, Msgs>(pub object<I>, pub Msgs);
+
+macro_rules! impl_messages {
+    ($M01:ident, $($M_:ident,)*) => {
+        impl<$M01, $($M_,)*> Encode for messages<$M01::Interface, ($M01, $($M_,)*)>
+        where
+            $M01: Message + Encode<$M01::Signature, Error: From<<message_header as Encode>::Error>>,
+        $(
+            $M_: Message<Interface = $M01::Interface, Direction = $M01::Direction> + Encode<$M_::Signature>,
+            $M01::Error: From<$M_::Error>,
+        )*
+        {
+            type Error = $M01::Error;
+
+            #[allow(non_snake_case)]
+            fn check_len(&self) -> BufLen {
+                let ($M01, $($M_,)*) = &self.1;
+                <message_header>::LEN + $M01.check_len()
+                $( + <message_header>::LEN + $M_.check_len() )*
+            }
+
+            #[allow(non_snake_case)]
+            fn encode(&self, buf: &mut Buf) -> Result<(), Self::Error> {
+                let messages(object_id, ($M01, $($M_,)*)) = self;
+                let object_id = *object_id;
+
+                let hdr = message_header::new_for_msg(object_id, $M01);
+                hdr.encode(buf)?;
+                $M01.encode(buf)?;
+
+            $(
+                let hdr = message_header::new_for_msg(object_id, $M_);
+                hdr.encode(buf)?;
+                $M_.encode(buf)?;
+            )*
+
+                Ok(())
+            }
+        }
+
+        impl<$M01, $($M_,)*> MessageList for messages<$M01::Interface, ($M01, $($M_,)*)>
+        where
+            $M01: Message,
+            Self: Encode,
+        {
+            type Direction = $M01::Direction;
+        }
+    };
+}
+tuples! { impl_messages }

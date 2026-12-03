@@ -249,6 +249,9 @@ impl PathBuilder {
     pub fn type_path(self) -> <TypePath as Builder>::Builder {
         TypePath::builder().path(self.0)
     }
+    pub fn into_type(self) -> Type {
+        self.type_path().into_type()
+    }
     pub fn macro_call(self) -> <Macro as Builder>::Builder {
         Macro::builder().path(self.0)
     }

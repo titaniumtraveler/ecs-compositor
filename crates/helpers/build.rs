@@ -22,7 +22,9 @@ fn protos(out_dir: &String) -> impl IntoIterator<Item = Event<'_>> {
         Dir::with("", "wayland-protocols")
             .dir(
                 Dir::new().protocol("wayland/protocol/wayland.xml", "wayland.rs").dir(
-                    Dir::with("wayland-protocols/stable", "xdg").protocol("xdg-shell/xdg-shell.xml", "xdg-shell.rs"),
+                    Dir::with("wayland-protocols/stable", "xdg")
+                        .protocol("xdg-shell/xdg-shell.xml", "xdg-shell.rs")
+                        .protocol("viewporter/viewporter.xml", "viewporter.rs"),
                 ),
             )
             .dir(

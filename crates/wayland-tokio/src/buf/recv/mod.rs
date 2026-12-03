@@ -8,11 +8,14 @@ use ecs_compositor_core::message_header;
 use phasesync::WrappingU6;
 use std::{
     cell::UnsafeCell,
-    fmt::Debug,
+    fmt::{self, Debug},
     num::NonZero,
     os::fd::RawFd,
     ptr::slice_from_raw_parts_mut,
-    sync::{Mutex, atomic::AtomicU64},
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering::Relaxed},
+    },
 };
 
 pub use self::{
@@ -45,12 +48,23 @@ unsafe impl Sync for RecvBuf {}
 
 impl Debug for RecvBuf {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        struct Display<T>(T);
+        impl<T: fmt::Display> Debug for Display<T> {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                let s = &self.0;
+                match f.alternate() {
+                    false => write!(f, "{s}"),
+                    true => write!(f, "{s:#}"),
+                }
+            }
+        }
+
         f.debug_struct("RecvBuf")
-            // .field("slot_buf", &self.slot_buf)
+            .field("slot_buf", &Display(&self.slot_buf))
             .field("data", &self.data)
             .field("ctrl", &self.ctrl)
-            // .field("shared", &self.shared)
-            // .field("unshared", &self.unshared)
+            .field("shared", &self.shared)
+            .field("unshared", &self.unshared)
             .finish()
     }
 }
@@ -70,6 +84,15 @@ impl Ringbuf for RecvBuf {
 pub struct SharedState {
     pub wait: Borrowed<RecvBuf, Wait, AtomicU64>,
     pub free: Shared<RecvBuf, Free, AtomicU64>,
+}
+
+impl Debug for SharedState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SharedState")
+            .field("wait", &Info(self.wait.value.load(Relaxed)))
+            .field("free", &Info(self.free.value.load(Relaxed)))
+            .finish()
+    }
 }
 
 #[derive(Debug)]

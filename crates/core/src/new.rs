@@ -5,6 +5,8 @@ use std::{
     cmp::Ordering,
     fmt::{self, Display},
     io,
+    iter::Sum,
+    marker::PhantomData,
     ops::{Add, AddAssign},
     os::fd::RawFd,
     ptr::slice_from_raw_parts_mut,
@@ -119,18 +121,27 @@ pub struct BufLen {
     pub ctrl: usize,
 }
 impl BufLen {
-    pub const DEFAULT: Self = Self { data: 0, ctrl: 0 };
+    pub const EMPTY: Self = Self { data: 0, ctrl: 0 };
     /// `data` is in units of [`u32`]
     pub const fn with_data(data: usize) -> Self {
-        Self { data, ..Self::DEFAULT }
+        Self { data, ..Self::EMPTY }
     }
     /// `ctrl` is in units of [`RawFd`]
     pub const fn with_ctrl(ctrl: usize) -> Self {
-        Self { ctrl, ..Self::DEFAULT }
+        Self { ctrl, ..Self::EMPTY }
     }
 
     pub const fn data_in_bytes(&self) -> usize {
         self.data * 4
+    }
+
+    pub const fn data_in_bytes_u16(&self) -> u16 {
+        debug_assert!(self.data * 4 <= u16::MAX as _);
+        (self.data * 4) as u16
+    }
+    pub const fn data_in_bytes_u32(&self) -> u32 {
+        debug_assert!(self.data * 4 <= u32::MAX as _);
+        (self.data * 4) as u32
     }
 }
 
@@ -144,6 +155,11 @@ impl Add for BufLen {
 impl AddAssign for BufLen {
     fn add_assign(&mut self, rhs: Self) {
         *self = *self + rhs;
+    }
+}
+impl Sum for BufLen {
+    fn sum<I: Iterator<Item = Self>>(iter: I) -> Self {
+        iter.fold(BufLen::EMPTY, |acc, len| acc + len)
     }
 }
 
@@ -161,7 +177,7 @@ pub trait Decode<'buf, T = Self> {
 }
 
 /// The value is the 32-bit value of the signed int.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[allow(non_camel_case_types)]
 pub struct int(pub i32);
 
@@ -200,7 +216,7 @@ impl Decode<'_, int> for int {
 }
 
 /// The value is the 32-bit value of the unsigned int.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[allow(non_camel_case_types)]
 pub struct uint(pub u32);
 
@@ -238,6 +254,39 @@ impl Decode<'_, uint> for uint {
                 .ok_or_else(|| Error::too_short(BufLen::with_data(1), buf))?
                 .cast::<u32>();
             Ok(uint(ptr.read()))
+        }
+    }
+}
+impl Encode<uint> for u32 {
+    type Error = Error;
+    fn check_len(&self) -> BufLen {
+        BufLen { data: 1, ctrl: 0 }
+    }
+    fn encode(&self, buf: &mut Buf) -> Result<(), Self::Error> {
+        unsafe {
+            let ptr = buf
+                .data
+                .split_arr::<1>()
+                .ok_or_else(|| Error::too_short(BufLen::with_data(1), buf))?
+                .cast::<u32>();
+            ptr.write(*self);
+            Ok(())
+        }
+    }
+}
+impl Decode<'_, uint> for u32 {
+    type Error = Error;
+    fn decode(buf: &mut Buf) -> Result<Self, Self::Error>
+    where
+        Self: Sized,
+    {
+        unsafe {
+            let ptr = buf
+                .data
+                .split_arr::<1>()
+                .ok_or_else(|| Error::too_short(BufLen::with_data(1), buf))?
+                .cast::<u32>();
+            Ok(ptr.read())
         }
     }
 }
@@ -289,7 +338,7 @@ impl Decode<'_, fixed> for fixed {
 #[derive(Debug, Clone, Copy)]
 pub struct array<'a>(pub &'a [u8]);
 
-impl Encode<array<'_>> for array<'_> {
+impl<'a> Encode<array<'a>> for array<'_> {
     type Error = Error;
 
     fn check_len(&self) -> BufLen {
@@ -320,7 +369,7 @@ impl Encode<array<'_>> for array<'_> {
         }
     }
 }
-impl<'buf> Decode<'buf, array<'buf>> for array<'buf> {
+impl<'a, 'buf> Decode<'buf, array<'a>> for array<'buf> {
     type Error = Error;
 
     fn decode(buf: &mut Buf) -> Result<Self, Self::Error>
@@ -362,7 +411,7 @@ impl<'a> fmt::Debug for string<'a> {
     }
 }
 
-impl Encode<string<'_>> for string<'_> {
+impl<'a> Encode<string<'a>> for string<'_> {
     type Error = Error;
     fn check_len(&self) -> BufLen {
         array(self.0).check_len()
@@ -372,7 +421,7 @@ impl Encode<string<'_>> for string<'_> {
         array(self.0).encode(buf)
     }
 }
-impl<'buf> Decode<'buf, string<'buf>> for string<'buf> {
+impl<'a, 'buf> Decode<'buf, string<'a>> for string<'buf> {
     type Error = Error;
 
     fn decode(buf: &mut Buf) -> Result<Self, Self::Error>
@@ -383,7 +432,7 @@ impl<'buf> Decode<'buf, string<'buf>> for string<'buf> {
     }
 }
 
-impl<'a> Encode<string<'a>> for &'a str {
+impl<'a> Encode<string<'a>> for &str {
     type Error = Error;
 
     fn check_len(&self) -> BufLen {
@@ -417,7 +466,7 @@ impl<'a> Encode<string<'a>> for &'a str {
     }
 }
 
-impl<'buf> Decode<'buf, string<'buf>> for &'buf str {
+impl<'a, 'buf> Decode<'buf, string<'a>> for &'buf str {
     type Error = Error;
     fn decode(buf: &mut Buf) -> Result<Self, Self::Error>
     where
@@ -437,6 +486,9 @@ impl<'buf> Decode<'buf, string<'buf>> for &'buf str {
 #[derive(Clone, Copy)]
 pub struct object<I>(pub I, pub u32);
 impl<I: Interface> object<I> {
+    pub fn cast<T: Interface>(self) -> object<T> {
+        object(T::DEFAULT, self.1)
+    }
     pub fn to_newid(self) -> newid<I> {
         newid(self.0, self.1)
     }
@@ -483,7 +535,7 @@ impl<I> Encode<Option<object<I>>> for Option<object<I>> {
         uint(self.as_ref().map(|obj| obj.1).unwrap_or(0)).encode(buf)
     }
 }
-impl<I: Interface> Decode<'_, object<I>> for Option<object<I>> {
+impl<I: Interface> Decode<'_, Option<object<I>>> for Option<object<I>> {
     type Error = Error;
     fn decode(buf: &mut Buf) -> Result<Self, Self::Error>
     where
@@ -519,8 +571,23 @@ impl<I: Interface> Decode<'_, object<I>> for object<I> {
 /// but in the case where it’s not specified, a new_id is preceded by a string specifying the
 /// interface name, and a uint specifying the version.
 #[allow(non_camel_case_types)]
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub struct newid<I>(pub I, pub u32);
+
+impl<I: Interface> fmt::Debug for newid<I> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("newid").field(&I::NAME).field(&self.1).finish()
+    }
+}
+
+impl<I: Interface> newid<I> {
+    pub fn cast<O: Interface>(self) -> newid<O> {
+        newid(O::DEFAULT, self.1)
+    }
+    pub fn to_obj(self) -> object<I> {
+        object(self.0, self.1)
+    }
+}
 
 impl<I> Eq for newid<I> {}
 impl<I> PartialEq for newid<I> {
@@ -603,6 +670,37 @@ impl<'buf> Decode<'buf, newid_dyn<'buf>> for newid_dyn<'buf> {
             version: <_>::decode(buf)?,
             id: <_>::decode(buf)?,
         })
+    }
+}
+impl<Interface, Version, Id> Encode<newid_dyn<'_>> for (Interface, Version, Id)
+where
+    Interface: Encode<string<'static>, Error: From<Version::Error> + From<Id::Error>>,
+    Version: Encode<uint>,
+    Id: Encode<newid<()>>,
+{
+    type Error = Interface::Error;
+    fn check_len(&self) -> BufLen {
+        BufLen::default() + self.0.check_len() + self.1.check_len() + self.2.check_len()
+    }
+    fn encode(&self, buf: &mut Buf) -> Result<(), Self::Error> {
+        self.0.encode(buf)?;
+        self.1.encode(buf)?;
+        self.2.encode(buf)?;
+        Ok(())
+    }
+}
+impl<'a, Interface, Version, Id> Decode<'a, newid_dyn<'_>> for (Interface, Version, Id)
+where
+    Interface: Decode<'a, string<'static>, Error: From<Version::Error> + From<Id::Error>>,
+    Version: Decode<'a, uint>,
+    Id: Decode<'a, newid<()>>,
+{
+    type Error = Interface::Error;
+    fn decode(buf: &mut Buf) -> Result<Self, Self::Error>
+    where
+        Self: Sized,
+    {
+        <(Interface, Version, Id) as Decode<(string, uint, newid<()>)>>::decode(buf)
     }
 }
 
@@ -722,7 +820,7 @@ macro_rules! impl_tuple_list {
     };
 }
 
-macro_rules! callback_impl_encode {
+macro_rules! impl_encode {
     (($S01:ident, $T01:ident, $t01:ident), $(($signature:ident, $type:ident, $name:ident),)*) => {
         impl<$T01, $($type,)* $S01, $($signature,)* > Encode<($S01, $($signature,)*)> for ($T01, $($type,)*)
         where
@@ -745,7 +843,7 @@ macro_rules! callback_impl_encode {
         }
     };
 }
-macro_rules! callback_impl_decode {
+macro_rules! impl_decode {
     (($S01:ident, $T01:ident, $t01:ident), $(($signature:ident, $type:ident, $name:ident),)*) => {
         impl<'a, $T01, $($type,)* $S01, $($signature,)* > Decode<'a, ($S01, $($signature,)*)> for ($T01, $($type,)*)
         where
@@ -767,8 +865,8 @@ macro_rules! callback_impl_decode {
 
     };
 }
-impl_tuple_list!(callback_impl_encode);
-impl_tuple_list!(callback_impl_decode);
+impl_tuple_list!(impl_encode);
+impl_tuple_list!(impl_decode);
 
 #[allow(non_camel_case_types)]
 #[derive(Clone, Copy)]
@@ -827,6 +925,14 @@ impl<I> message_header<I> {
 
         BufLen::with_data(data as usize)
     }
+
+    pub fn new_for_msg<M: Message<Interface = I> + Encode<M::Signature>>(object_id: object<I>, msg: &M) -> Self {
+        message_header {
+            object_id,
+            datalen: <message_header>::LEN.data_in_bytes_u16() + msg.check_len().data_in_bytes_u16(),
+            opcode: M::OPCODE,
+        }
+    }
 }
 
 impl message_header {
@@ -849,10 +955,40 @@ where
         <message_header>::LEN + self.1.check_len()
     }
     fn encode(&self, buf: &mut Buf) -> Result<(), Self::Error> {
-        let hdr = message_header {
-            object_id: self.0,
-            datalen: <message_header>::LEN.data_in_bytes() as u16 + self.1.check_len().data_in_bytes() as u16,
-            opcode: M::OPCODE,
+        let hdr = message_header::new_for_msg(self.0, &self.1);
+
+        hdr.encode(buf)?;
+        self.1.encode(buf)
+    }
+}
+
+#[allow(non_camel_case_types)]
+#[derive(Clone, Copy)]
+pub struct message_as<M: Message, T: Encode<M::Signature, Error: From<Error>>>(
+    pub object<M::Interface>,
+    pub T,
+    pub PhantomData<M>,
+);
+
+impl<M, T> Encode<message<M>> for message_as<M, T>
+where
+    M: Message,
+    T: Encode<M::Signature, Error: From<Error>>,
+{
+    type Error = T::Error;
+
+    fn check_len(&self) -> BufLen {
+        <message_header>::LEN + self.1.check_len()
+    }
+
+    fn encode(&self, buf: &mut Buf) -> Result<(), Self::Error> {
+        let hdr = {
+            let object_id = self.0;
+            message_header {
+                object_id,
+                datalen: <message_header>::LEN.data_in_bytes_u16() + self.1.check_len().data_in_bytes_u16(),
+                opcode: M::OPCODE,
+            }
         };
 
         hdr.encode(buf)?;

@@ -9,10 +9,18 @@ use std::{
 };
 use tracing::info;
 
-#[derive(Debug)]
 pub struct Shared<Buf, T, V> {
     pub value: V,
     pub _marker: PhantomData<(Buf, T)>,
+}
+
+impl<Buf: Debug, T: Debug, V: Debug> Debug for Shared<Buf, T, V> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Shared")
+            .field("value", &self.value)
+            .field("_marker", &self._marker)
+            .finish()
+    }
 }
 
 impl<Buf, T, V> Shared<Buf, T, V> {
@@ -218,16 +226,19 @@ where
         }
         buf.phasesync().reset_slots(slots);
 
+        info!("not fast_path");
         let mut from = new_value.get_pos();
         let mut upto = next_val.get_pos();
-        while let FreeReturn::AllSlotsDead =
+        while let FreeReturn::AllSlotsDead = {
+            info!("set_in_search_range_with_commit");
             buf.phasesync()
                 .set_in_search_range_with_commit((from + Buf::WrappingUsize::new(1))..=upto, |new_pos| {
                     new_value = new_value.set_pos(new_pos);
                     prev.set_with_next(buf, self, value, orig_from, new_value);
-                    // info!(?new_value, "commit");
+                    info!("commit");
                 })
-        {
+        } {
+            info!("all slots dead");
             if !next.notify_all_slot_dead(buf, &mut next_val, |old, new| {
                 let old_pos = old.get_pos();
                 let new_pos = new.get_pos();

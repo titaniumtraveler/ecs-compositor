@@ -6,22 +6,24 @@ use crate::{
     },
     dispatch::{
         CallbackState, ClientId, Dispatch, GetDispatchClient, Listener,
-        register::{IntoRegisterListeners, RegisterListeners},
+        register::{IntoRegisterListeners, List::L01, RecvObjectExt},
     },
     msg_io::cmsg_cursor::{self, CmsgCursor},
 };
 use ecs_compositor_core::{
     RawSliceExt,
-    new::{Event, Request},
+    new::{Event, Interface, Request, newid, object},
 };
+use ecs_helpers::protocols::new::protocols::wayland::wl_display;
 use futures::future::poll_fn;
 use libc::{
-    CMSG_DATA, CMSG_FIRSTHDR, CMSG_LEN, CMSG_SPACE, MSG_DONTWAIT, SCM_RIGHTS, SOL_SOCKET, c_int, c_uint, cmsghdr,
-    iovec, msghdr,
+    __errno_location, CMSG_DATA, CMSG_FIRSTHDR, CMSG_LEN, CMSG_SPACE, MSG_DONTWAIT, SCM_RIGHTS, SOL_SOCKET, c_uint,
+    cmsghdr, iovec, msghdr,
 };
 use std::{
     borrow::Borrow,
     cmp::{self, Ordering},
+    collections::VecDeque,
     ffi::c_void,
     fmt::{self, Debug, Formatter},
     io,
@@ -37,7 +39,10 @@ use std::{
     sync::{Arc, Mutex},
     task::{Context, Poll, ready},
 };
-use tokio::io::{Ready, unix::AsyncFd};
+use tokio::io::{
+    Ready,
+    unix::{AsyncFd, AsyncFdReadyGuard},
+};
 use tracing::{debug, info, instrument, trace, warn};
 
 #[derive(Debug, Clone)]
@@ -80,12 +85,49 @@ impl Client {
             recv_dispatch: Default::default(),
             recv_buf: RecvBuf::new(),
             send_buf: SendBuf::new(),
+            newid_manager: Mutex::new(NewIdManager::default()),
             sock: AsyncFd::new(fd)?,
         })))
     }
 
     pub fn sock(&self) -> &UnixStream {
         self.0.sock.get_ref()
+    }
+
+    pub fn newid(&self) -> u32 {
+        self.0.newid_manager.lock().unwrap().newid()
+    }
+
+    #[instrument(level = "debug", fields(self = ?self.0.sock), ret)]
+    pub fn newid_into<I: Interface>(&self, obj: &mut object<I>) -> newid<I> {
+        debug_assert_eq!(obj.1, 0);
+        obj.1 = self.newid();
+        newid(I::DEFAULT, obj.1)
+    }
+
+    pub fn spawn_delete_id_manager(&self) {
+        let client = self.clone();
+        tokio::spawn(async move {
+            let res = async move {
+                let mut listener = pin!(
+                    client.recv(object(wl_display::wl_display, 1).opcodes::<(wl_display::event::delete_id,), _>())
+                );
+                while let Some(mut msgs) = listener.as_mut().recv().await? {
+                    let mut newid_manager = client.0.newid_manager.lock().unwrap();
+                    for msg in &mut msgs {
+                        let (_, L01(wl_display::event::delete_id { id })) = msg?;
+                        trace!(?id, "delete_id");
+                        newid_manager.delete_id(id.0);
+                    }
+                }
+                tracing::error!("exit wl_display.delete_id");
+                io::Result::Ok(())
+            }
+            .await;
+            if let Err(err) = res {
+                tracing::error!(err_display = %err, err_debug = ?err, "exit wl_display.delete_id");
+            }
+        });
     }
 
     pub fn recv<'a, C: IntoRegisterListeners<'a, Event, Listener: Clone>>(
@@ -101,7 +143,11 @@ impl Client {
     {
         let msgs = msgs.borrow();
         // acquire (or poll) buffer
-        let handle = poll_fn(|cx| self.0.send_buf.poll_acquire(msgs.check_len(), cx)).await;
+        let handle = poll_fn(|cx| {
+            info!("acquire send handle: {:#?}", self.0.send_buf);
+            self.0.send_buf.poll_acquire(msgs.check_len().into(), cx)
+        })
+        .await;
         {
             let mut buf = handle.get_buf();
 
@@ -109,7 +155,7 @@ impl Client {
             msgs.encode(&mut buf).map_err(io::Error::other)?;
         }
         handle.commit();
-        info!("{:#?}", self.0.send_buf);
+        info!("commit send handle: {:#?}", self.0.send_buf);
 
         // try sending buffer content
         let mut sock = pin!(SendSock::new(&self.0.sock));
@@ -129,26 +175,79 @@ pub(crate) struct ClientInner {
     pub(crate) send_buf: SendBuf,
 
     pub(crate) sock: AsyncFd<UnixStream>,
+
+    newid_manager: Mutex<NewIdManager>,
 }
 
 impl ClientInner {
-    pub(crate) fn do_recv(&self, id: ClientId) -> FutRecv<'_> {
-        FutRecv { id, client: self }
+    pub(crate) fn do_recv<'a>(&'a self, id: ClientId) -> impl Future<Output = io::Result<bool>> + 'a {
+        FutRecv {
+            id,
+            client: self,
+            fut: PollReady {
+                f: || {
+                    trace!("self.sock.readable()");
+                    self.sock.readable()
+                },
+                fut: None,
+            },
+        }
+    }
+}
+
+pub(crate) struct FutRecv<'a, Fut> {
+    id: ClientId,
+    client: &'a ClientInner,
+    fut: Fut,
+}
+
+impl<Fut> Debug for FutRecv<'_, Fut> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FutRecv")
+            .field("id", &self.id)
+            .field("client", &self.client)
+            .finish()
     }
 }
 
 #[derive(Debug)]
-pub(crate) struct FutRecv<'a> {
-    id: ClientId,
-    client: &'a ClientInner,
+pub(crate) struct PollReady<F, Fut> {
+    f: F,
+    fut: Option<Fut>,
 }
 
-impl Future for FutRecv<'_> {
+impl<F, Fut> Future for PollReady<F, Fut>
+where
+    F: Fn() -> Fut,
+    Fut: Future,
+{
+    type Output = Fut::Output;
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let s = unsafe { self.get_unchecked_mut() };
+
+        let fut = match &mut s.fut {
+            None => s.fut.insert((s.f)()),
+            Some(fut) => fut,
+        };
+        // // Inherit `Pin` from above
+        let fut = unsafe { Pin::new_unchecked(fut) };
+        let res = ready!(fut.poll(cx));
+        s.fut = None;
+        info!("sock.readable() dropped");
+        Poll::Ready(res)
+    }
+}
+
+impl<'a, Fut> Future for FutRecv<'_, Fut>
+where
+    Fut: Future<Output = io::Result<AsyncFdReadyGuard<'a, UnixStream>>>,
+{
     type Output = io::Result<bool>;
 
     #[instrument(level = "trace", ret)]
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let Self { id, client } = unsafe { self.get_unchecked_mut() };
+        let Self { id, client, fut, .. } = unsafe { self.get_unchecked_mut() };
+        let mut fut = unsafe { Pin::new_unchecked(fut) };
         let mut state = client.recv_state.lock().unwrap();
         let mut state = unsafe { Pin::new_unchecked(&mut *state) };
         let mut dispatch = client.recv_dispatch.lock().unwrap();
@@ -170,7 +269,7 @@ impl Future for FutRecv<'_> {
                 if clients.is_full() {
                     return Poll::Ready(Ok(false));
                 }
-                let (handle, parse_err, io_err) = ready!(state.as_mut().poll(&client.sock, &mut dispatch, buf, cx));
+                let (handle, parse_err, io_err) = ready!(state.as_mut().poll(fut.as_mut(), &mut dispatch, buf, cx));
 
                 let mut do_return = false;
                 if let Some(handle) = handle {
@@ -234,9 +333,9 @@ impl Receiver {
         Self { sock_state: RecvSockState::new(), state: RecvState::new() }
     }
 
-    pub(crate) fn poll<'buf>(
+    pub(crate) fn poll<'a, 'buf>(
         self: Pin<&mut Self>,
-        sock: &AsyncFd<UnixStream>,
+        fut: Pin<&mut impl Future<Output = io::Result<AsyncFdReadyGuard<'a, UnixStream>>>>,
         dispatch: &mut Dispatch,
         buf: &'buf RecvBuf,
         cx: &mut Context<'_>,
@@ -247,15 +346,15 @@ impl Receiver {
     )> {
         unsafe {
             let Self { state, sock_state } = self.get_unchecked_mut();
-            let mut sock = RecvSock { sock, state: sock_state };
+            let mut sock = RecvSock { fut, state: sock_state };
 
             state.recv(Pin::new(&mut sock), buf, dispatch, cx)
         }
     }
 }
 
-struct RecvSock<'a> {
-    sock: &'a AsyncFd<UnixStream>,
+struct RecvSock<'a, Fut> {
+    fut: Pin<&'a mut Fut>,
     state: &'a mut RecvSockState,
 }
 struct RecvSockState {
@@ -287,20 +386,23 @@ impl RecvSockState {
     }
 }
 
-impl AsyncRecv for RecvSock<'_> {
+impl<'a, Fut> AsyncRecv for RecvSock<'_, Fut>
+where
+    Fut: Future<Output = io::Result<AsyncFdReadyGuard<'a, UnixStream>>>,
+{
     fn poll_recv(
         self: Pin<&mut Self>,
         data_buf: &mut &mut [libc::iovec],
         ctrl_buf: &mut &mut [libc::iovec],
         cx: &mut Context<'_>,
     ) -> Poll<io::Result<IoCount>> {
-        let RecvSock { sock: fd, state: RecvSockState { cmsg_buf, cmsg_cursor, ctrl_cursor, .. } } =
+        let RecvSock { fut, state: RecvSockState { cmsg_buf, cmsg_cursor, ctrl_cursor, .. } } =
             unsafe { self.get_unchecked_mut() };
         // info!(fd = ?fd.get_ref(), ?cmsg_cursor, ?ctrl_cursor, "Sock::poll_recv()");
         'recv: loop {
             let mut guard = ready!({
-                let poll = fd.poll_read_ready(cx);
-                debug!(?fd, ?poll);
+                let poll = fut.as_mut().poll(cx);
+                debug!(?poll, "poll");
                 poll
             })?;
             let (data_count, cursor) = match &mut *cmsg_cursor {
@@ -451,7 +553,7 @@ impl<'a> SendSock<'a> {
 pub(crate) struct DbgMsg(pub msghdr);
 impl Debug for DbgMsg {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        let msghdr { msg_name, msg_namelen, msg_iov, msg_iovlen, msg_control, msg_controllen, msg_flags } = &self.0;
+        let msghdr { msg_name, msg_namelen, msg_iov, msg_iovlen, .. } = &self.0;
         let mut s = f.debug_struct("msghdr");
 
         if !msg_name.is_null() {
@@ -466,6 +568,7 @@ impl Debug for DbgMsg {
         if !msg_iov.is_null() {
             let iov = unsafe { &*slice_from_raw_parts(msg_iov.cast::<iovec>(), *msg_iovlen) };
             s.field("msg_iov", &format_args!("{:?}", iov));
+            s.field("msg_iovlen", &self.0.msg_iovlen);
 
             s.field("msg_iov_data", &IovData(iov));
             struct IovData<'a>(&'a [iovec]);
@@ -485,10 +588,11 @@ impl Debug for DbgMsg {
                 }
             }
         }
+        s //
+            .field("msg_control", &self.0.msg_control)
+            .field("msg_controllen", &self.0.msg_controllen)
+            .field("msg_flags", &self.0.msg_flags);
 
-        // TODO: msg_control
-
-        // TODO: msg_flags
         s.finish()
     }
 }
@@ -543,17 +647,29 @@ impl AsyncSend for SendSock<'_> {
                 msg_namelen: 0,
                 msg_iov: msg_iov.ptr(),
                 msg_iovlen: msg_iov.len(),
-                msg_control: cmsg_buf.as_mut_ptr().cast(),
-                msg_controllen: unsafe { CMSG_SPACE(SIZE_OF_RAWFD * ctrl_to_consume) as _ },
+                msg_control: if ctrl_to_consume == 0 {
+                    ptr::null_mut()
+                } else {
+                    cmsg_buf.as_mut_ptr().cast()
+                },
+                msg_controllen: if ctrl_to_consume == 0 {
+                    0
+                } else {
+                    unsafe { CMSG_SPACE(SIZE_OF_RAWFD * ctrl_to_consume) as _ }
+                },
                 msg_flags: 0,
             };
 
-            let cmsg = unsafe { &mut *CMSG_FIRSTHDR(&msg) };
-            cmsg.cmsg_level = SOL_SOCKET;
-            cmsg.cmsg_type = SCM_RIGHTS;
-            cmsg.cmsg_len = unsafe { CMSG_LEN(SIZE_OF_RAWFD * ctrl_to_consume) } as _;
+            let mut cmsg_data = if ctrl_to_consume == 0 {
+                ptr::null_mut()
+            } else {
+                let cmsg = unsafe { &mut *CMSG_FIRSTHDR(&msg) };
+                cmsg.cmsg_level = SOL_SOCKET;
+                cmsg.cmsg_type = SCM_RIGHTS;
+                cmsg.cmsg_len = unsafe { CMSG_LEN(SIZE_OF_RAWFD * ctrl_to_consume) } as _;
 
-            let mut cmsg_data = unsafe { CMSG_DATA(cmsg) }.cast::<RawFd>();
+                unsafe { CMSG_DATA(cmsg) }.cast::<RawFd>()
+            };
 
             let mut ctrl_consumed = 0;
             let mut ctrl_iov_consumed = 0;
@@ -593,27 +709,33 @@ impl AsyncSend for SendSock<'_> {
                 }
             }
             debug_assert_eq!(ctrl_consumed, ctrl_to_consume);
-            debug_assert!({ cmsg_data.cast::<u8>() <= unsafe { (cmsg_buf.as_mut_slice() as *mut [u8]).end() } });
+            debug_assert!({
+                ctrl_to_consume == 0
+                    || cmsg_data.cast::<u8>() <= unsafe { (cmsg_buf.as_mut_slice() as *mut [u8]).end() }
+            });
 
             trace!("{:#?}", DbgMsg(msg));
 
             let data_to_consume = {
                 let ret = unsafe { libc::sendmsg(fd, &msg, MSG_DONTWAIT) };
-                match ret.cmp(&0) {
-                    Ordering::Less => {
-                        let e = -ret as c_int;
-                        if e != libc::EWOULDBLOCK {
-                            *err = Some(io::Error::from_raw_os_error(e));
+                trace!("{ret} = sendmsg({fd},{msg:#?})", msg = DbgMsg(msg));
+                match ret {
+                    -1 => {
+                        let e = unsafe { *__errno_location() };
+                        trace!(err = ?e, "err");
+                        if e == libc::EWOULDBLOCK {
                             guard.clear_ready_matching(Ready::WRITABLE);
+                        } else {
+                            *err = Some(io::Error::from_raw_os_error(e));
                         }
 
                         break;
                     }
-                    Ordering::Equal => {
+                    0 => {
                         *is_closed = true;
                         break;
                     }
-                    Ordering::Greater => ret as usize,
+                    ret => ret as usize,
                 }
             };
 
@@ -669,6 +791,37 @@ impl AsyncSend for SendSock<'_> {
             }
 
             written => Poll::Ready(Ok(written)),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct NewIdManager {
+    next_id: u32,
+    unused_ids: VecDeque<u32>,
+}
+
+impl Default for NewIdManager {
+    fn default() -> Self {
+        Self { next_id: 2, unused_ids: VecDeque::new() }
+    }
+}
+
+impl NewIdManager {
+    fn newid(&mut self) -> u32 {
+        self.unused_ids.pop_front().unwrap_or_else(|| {
+            let id = self.next_id;
+            self.next_id += 1;
+            id
+        })
+    }
+
+    fn delete_id(&mut self, id: u32) {
+        if self.next_id - 1 == id {
+            self.next_id = id;
+        } else {
+            let index = self.unused_ids.binary_search(&id).expect_err("id was already deleted");
+            self.unused_ids.insert(index, id);
         }
     }
 }

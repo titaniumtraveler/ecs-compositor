@@ -9,6 +9,7 @@ macro_rules! new_id {
 
 // mod buffer;
 pub mod buf;
+pub mod buf2;
 pub mod client;
 pub mod connection;
 pub mod dispatch;

@@ -713,8 +713,8 @@ impl<'data, I: Interface> Value<'data> for bind<I> {
                     (padding, data)
                 };
 
-                data.start().copy_from_nonoverlapping(I::NAME.as_ptr(), I::NAME.len());
-                padding.start().write_bytes(0, padding.len());
+                data.ptr().copy_from_nonoverlapping(I::NAME.as_ptr(), I::NAME.len());
+                padding.ptr().write_bytes(0, padding.len());
             }
 
             uint(I::VERSION).write(data, fds)?;

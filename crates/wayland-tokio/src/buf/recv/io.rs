@@ -112,6 +112,8 @@ impl RecvState {
             "collect_chunks()"
         }
 
+        // TODO: This *currently* doesn't necessarily make sure to consume all messages when the
+        // connection was already closed
         if handle.count == 0 && !self.socket_closed && io_err.is_none() && parse_err.is_none() {
             self.commit_buf_state(buf, &bufs, None, wait);
             trace! {

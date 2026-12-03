@@ -1,5 +1,5 @@
 use crate::new::{
-    C, ItemContext, ProtocolStore, attr_derive_iter, attr_list,
+    C, ProtocolStore, attr_derive_iter, attr_list,
     builders::{
         Builder, BuilderIntoInner, ExprBuilderExt, ExprCallBuilder, ImplItemFnBuilder, ItemImplBuilder, PathBuilder,
         PathSegmentBuilder, TypeBuilderExt,
@@ -406,7 +406,7 @@ pub trait CodegenInterface<'store> {
             interfaces(
                 iter_used_interfaces(|| messages, self.store())
                     .filter(|([proto, iface], _, _)| IfaceIdx([*proto, *iface]) != idx)
-                    .map(|(_, proto, iface)| p(&*proto.name, p(&*iface.name, n(&*iface.name))))
+                    .map(|(_, proto, iface)| p(&*proto.name, n(&*iface.name)))
                     .collect(),
             ),
         ]
@@ -478,14 +478,16 @@ pub trait CodegenInterface<'store> {
 
     fn message_arg_type(&mut self, idx: MessageArgIdx, static_lifetime: bool) -> Type {
         use wayland_scanner_lib::protocol::Type;
-        dbg!(idx);
-        eprintln!(
-            "\n{idx:?} = {:?}::{:?}",
-            self.store()[idx.iface()].name,
-            self.store()[idx.msg()].name,
-        );
         let arg = &self.store()[idx];
         match &arg.typ {
+            Type::Int | Type::Uint if let Some(enum_) = arg.enum_.as_deref() => match enum_.split_once('.') {
+                Some((iface, enum_)) => {
+                    path([iface, "enumeration", enum_].map(path_segment)).into_builder().into_type()
+                }
+                None => path(["super", "enumeration", enum_].map(path_segment))
+                    .into_builder()
+                    .into_type(),
+            },
             typ @ (Type::Int | Type::Uint | Type::Fixed | Type::Fd) => {
                 C(ident(match typ {
                     Type::Int => "int",
@@ -499,8 +501,8 @@ pub trait CodegenInterface<'store> {
             }
 
             typ @ (Type::NewId | Type::Object) if let Some(iface) = &arg.interface => TypePath::builder()
-                .path(
-                    PathSegment::builder()
+                .path({
+                    let obj = PathSegment::builder()
                         .ident(ident(match typ {
                             Type::NewId => "newid",
                             Type::Object => "object",
@@ -508,12 +510,31 @@ pub trait CodegenInterface<'store> {
                         }))
                         .arguments(PathArguments::AngleBracketed(
                             AngleBracketedGenericArguments::builder()
-                                .args([GenericArgument::Type(C(self.ident(iface)).ty().0)].into_iter().collect())
+                                .args(
+                                    [GenericArgument::Type(match iface == &self.store()[idx.iface()].name {
+                                        true => path([self.ident(iface)].map(path_segment)).into_builder().into_type(),
+                                        false => path([self.ident(iface), self.ident(iface)].map(path_segment))
+                                            .into_builder()
+                                            .into_type(),
+                                    })]
+                                    .into_iter()
+                                    .collect(),
+                                )
                                 .0,
-                        ))
-                        .0
-                        .into(),
-                )
+                        ));
+                    match arg.allow_null {
+                        false => obj.into_path().0,
+                        true if let Type::NewId = typ => unreachable!(),
+                        true => segment("Option")
+                            .arguments(PathArguments::AngleBracketed(
+                                AngleBracketedGenericArguments::builder()
+                                    .args([GenericArgument::Type(obj.into_path().into_type())].into_iter().collect())
+                                    .0,
+                            ))
+                            .0
+                            .into(),
+                    }
+                })
                 .0
                 .into(),
             Type::Object => TypePath::builder()
@@ -564,26 +585,6 @@ pub trait CodegenInterface<'store> {
 
     fn message_struct_field(&mut self, idx: MessageArgIdx) -> Result<Field> {
         let arg = &self.store()[idx];
-        eprintln!(
-            "\n{idx:?} = {:?}::{:?}.{:?}",
-            self.store()[idx.iface()].name,
-            self.store()[idx.msg()].name,
-            arg.name
-        );
-        eprintln!("after_idx {:?}", self.store()[idx]);
-        eprintln!("after_name {:?}", self.name(idx));
-        // for proto in &self.store().protocols {
-        //     eprintln!("proto={}", proto.name);
-        //     for iface in &proto.interfaces {
-        //         eprintln!("  iface={}", iface.name);
-        //         for request in &iface.requests {
-        //             eprintln!("    request={}", request.name);
-        //             for arg in &request.args {
-        //                 eprintln!("      arg={}", arg.name);
-        //             }
-        //         }
-        //     }
-        // }
         Ok(Field::builder()
             .attrs(doc(&arg.summary, &arg.description, AttrStyle::Outer).collect::<Result<_>>()?)
             .vis_pub()
@@ -1523,6 +1524,7 @@ impl UsedArgTypes {
         let mut acc = Self::default();
         messages.into_iter().flat_map(|msg| &msg.args).find(|arg| {
             match arg.typ {
+                _ if arg.enum_.is_some() => {}
                 ArgType::Int => acc.int = true,
                 ArgType::Uint => acc.uint = true,
                 ArgType::Fixed => acc.fixed = true,
@@ -1575,21 +1577,13 @@ where
     store.interfaces().filter(move |(_, _, iface)| {
         f().into_iter()
             .flat_map(|msg| &msg.args)
-            .filter_map(|arg| arg.interface.as_deref())
+            .filter_map(|arg| {
+                arg.interface.as_deref().or(arg
+                    .enum_
+                    .as_deref()
+                    .and_then(|enum_| enum_.split_once('.').map(|(iface, _)| iface)))
+            })
             .any(|name| iface.name == name)
-    })
-}
-#[allow(dead_code)]
-fn iter_used_enums<'a, 'store, F, I>(f: F, store: &ProtocolStore) -> impl Iterator<Item = ItemContext<'_, &data::Enum>>
-where
-    F: Fn() -> I,
-    I: IntoIterator<Item = &'a Message>,
-{
-    store.enums().filter(move |item_context| {
-        f().into_iter()
-            .flat_map(|msg| &msg.args)
-            .filter_map(|arg| arg.interface.as_deref())
-            .any(|name| item_context.item.name == name)
     })
 }
 

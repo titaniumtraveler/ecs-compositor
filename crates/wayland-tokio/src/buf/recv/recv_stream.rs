@@ -3,7 +3,7 @@ use crate::buf::recv::{
     recv_handle::{Buf, Cursor, Offset},
 };
 use ecs_compositor_core::{Interface, Message, message_header, object};
-use std::{convert::Infallible, marker::PhantomData};
+use std::marker::PhantomData;
 
 pub mod prelude {
     pub use super::{Iface, Opcode};
@@ -209,88 +209,89 @@ macro_rules! all_the_tuples {
     };
 }
 
+#[macro_export]
 macro_rules! list {
     ($name:ident <
         $t01:tt
         $(,)?
-    >) => { $name<$t01, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, > };
+    >) => { $name<$t01, ::core::convert::Infallible, ::core::convert::Infallible, ::core::convert::Infallible, ::core::convert::Infallible, ::core::convert::Infallible, ::core::convert::Infallible, ::core::convert::Infallible, ::core::convert::Infallible, ::core::convert::Infallible, ::core::convert::Infallible, ::core::convert::Infallible, ::core::convert::Infallible, ::core::convert::Infallible, ::core::convert::Infallible, ::core::convert::Infallible, > };
     ($name:ident <
         $t01:tt, $t02:tt
         $(,)?
-    >) => { $name<$t01, $t02, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, > };
+    >) => { $name<$t01, $t02, ::core::convert::Infallible, ::core::convert::Infallible, ::core::convert::Infallible, ::core::convert::Infallible, ::core::convert::Infallible, ::core::convert::Infallible, ::core::convert::Infallible, ::core::convert::Infallible, ::core::convert::Infallible, ::core::convert::Infallible, ::core::convert::Infallible, ::core::convert::Infallible, ::core::convert::Infallible, ::core::convert::Infallible, > };
     ($name:ident <
         $t01:tt, $t02:tt, $t03:tt
         $(,)?
-    >) => { $name<$t01, $t02, $t03, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, > };
+    >) => { $name<$t01, $t02, $t03, ::core::convert::Infallible, ::core::convert::Infallible, ::core::convert::Infallible, ::core::convert::Infallible, ::core::convert::Infallible, ::core::convert::Infallible, ::core::convert::Infallible, ::core::convert::Infallible, ::core::convert::Infallible, ::core::convert::Infallible, ::core::convert::Infallible, ::core::convert::Infallible, ::core::convert::Infallible, > };
     ($name:ident <
         $t01:tt, $t02:tt, $t03:tt, $t04:tt
         $(,)?
-    >) => { $name<$t01, $t02, $t03, $t04, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, > };
+    >) => { $name<$t01, $t02, $t03, $t04, ::core::convert::Infallible, ::core::convert::Infallible, ::core::convert::Infallible, ::core::convert::Infallible, ::core::convert::Infallible, ::core::convert::Infallible, ::core::convert::Infallible, ::core::convert::Infallible, ::core::convert::Infallible, ::core::convert::Infallible, ::core::convert::Infallible, ::core::convert::Infallible, > };
     ($name:ident <
         $t01:tt, $t02:tt, $t03:tt, $t04:tt,
         $t05:tt
         $(,)?
-    >) => { $name<$t01, $t02, $t03, $t04, $t05, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, > };
+    >) => { $name<$t01, $t02, $t03, $t04, $t05, ::core::convert::Infallible, ::core::convert::Infallible, ::core::convert::Infallible, ::core::convert::Infallible, ::core::convert::Infallible, ::core::convert::Infallible, ::core::convert::Infallible, ::core::convert::Infallible, ::core::convert::Infallible, ::core::convert::Infallible, ::core::convert::Infallible, > };
     ($name:ident <
         $t01:tt, $t02:tt, $t03:tt, $t04:tt,
         $t05:tt, $t06:tt
         $(,)?
-    >) => { $name<$t01, $t02, $t03, $t04, $t05, $t06, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, > };
+    >) => { $name<$t01, $t02, $t03, $t04, $t05, $t06, ::core::convert::Infallible, ::core::convert::Infallible, ::core::convert::Infallible, ::core::convert::Infallible, ::core::convert::Infallible, ::core::convert::Infallible, ::core::convert::Infallible, ::core::convert::Infallible, ::core::convert::Infallible, ::core::convert::Infallible, > };
     ($name:ident <
         $t01:tt, $t02:tt, $t03:tt, $t04:tt,
         $t05:tt, $t06:tt, $t07:tt
         $(,)?
-    >) => { $name<$t01, $t02, $t03, $t04, $t05, $t06, $t07, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, > };
+    >) => { $name<$t01, $t02, $t03, $t04, $t05, $t06, $t07, ::core::convert::Infallible, ::core::convert::Infallible, ::core::convert::Infallible, ::core::convert::Infallible, ::core::convert::Infallible, ::core::convert::Infallible, ::core::convert::Infallible, ::core::convert::Infallible, ::core::convert::Infallible, > };
     ($name:ident <
         $t01:tt, $t02:tt, $t03:tt, $t04:tt,
         $t05:tt, $t06:tt, $t07:tt, $t08:tt
         $(,)?
-    >) => { $name<$t01, $t02, $t03, $t04, $t05, $t06, $t07, $t08, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, > };
+    >) => { $name<$t01, $t02, $t03, $t04, $t05, $t06, $t07, $t08, ::core::convert::Infallible, ::core::convert::Infallible, ::core::convert::Infallible, ::core::convert::Infallible, ::core::convert::Infallible, ::core::convert::Infallible, ::core::convert::Infallible, ::core::convert::Infallible, > };
     ($name:ident <
         $t01:tt, $t02:tt, $t03:tt, $t04:tt,
         $t05:tt, $t06:tt, $t07:tt, $t08:tt,
         $t09:tt
         $(,)?
-    >) => { $name<$t01, $t02, $t03, $t04, $t05, $t06, $t07, $t08, $t09, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, > };
+    >) => { $name<$t01, $t02, $t03, $t04, $t05, $t06, $t07, $t08, $t09, ::core::convert::Infallible, ::core::convert::Infallible, ::core::convert::Infallible, ::core::convert::Infallible, ::core::convert::Infallible, ::core::convert::Infallible, ::core::convert::Infallible, > };
     ($name:ident <
         $t01:tt, $t02:tt, $t03:tt, $t04:tt,
         $t05:tt, $t06:tt, $t07:tt, $t08:tt,
         $t09:tt, $t10:tt
         $(,)?
-    >) => { $name<$t01, $t02, $t03, $t04, $t05, $t06, $t07, $t08, $t09, $t10, Infallible, Infallible, Infallible, Infallible, Infallible, Infallible, > };
+    >) => { $name<$t01, $t02, $t03, $t04, $t05, $t06, $t07, $t08, $t09, $t10, ::core::convert::Infallible, ::core::convert::Infallible, ::core::convert::Infallible, ::core::convert::Infallible, ::core::convert::Infallible, ::core::convert::Infallible, > };
     ($name:ident <
         $t01:tt, $t02:tt, $t03:tt, $t04:tt,
         $t05:tt, $t06:tt, $t07:tt, $t08:tt,
         $t09:tt, $t10:tt, $t11:tt
         $(,)?
-    >) => { $name<$t01, $t02, $t03, $t04, $t05, $t06, $t07, $t08, $t09, $t10, $t11, Infallible, Infallible, Infallible, Infallible, Infallible, > };
+    >) => { $name<$t01, $t02, $t03, $t04, $t05, $t06, $t07, $t08, $t09, $t10, $t11, ::core::convert::Infallible, ::core::convert::Infallible, ::core::convert::Infallible, ::core::convert::Infallible, ::core::convert::Infallible, > };
     ($name:ident <
         $t01:tt, $t02:tt, $t03:tt, $t04:tt,
         $t05:tt, $t06:tt, $t07:tt, $t08:tt,
         $t09:tt, $t10:tt, $t11:tt, $t12:tt
         $(,)?
-    >) => { $name<$t01, $t02, $t03, $t04, $t05, $t06, $t07, $t08, $t09, $t10, $t11, $t12, Infallible, Infallible, Infallible, Infallible, > };
+    >) => { $name<$t01, $t02, $t03, $t04, $t05, $t06, $t07, $t08, $t09, $t10, $t11, $t12, ::core::convert::Infallible, ::core::convert::Infallible, ::core::convert::Infallible, ::core::convert::Infallible, > };
     ($name:ident <
         $t01:tt, $t02:tt, $t03:tt, $t04:tt,
         $t05:tt, $t06:tt, $t07:tt, $t08:tt,
         $t09:tt, $t10:tt, $t11:tt, $t12:tt,
         $t13:tt
         $(,)?
-    >) => { $name<$t01, $t02, $t03, $t04, $t05, $t06, $t07, $t08, $t09, $t10, $t11, $t12, $t13, Infallible, Infallible, Infallible, > };
+    >) => { $name<$t01, $t02, $t03, $t04, $t05, $t06, $t07, $t08, $t09, $t10, $t11, $t12, $t13, ::core::convert::Infallible, ::core::convert::Infallible, ::core::convert::Infallible, > };
     ($name:ident <
         $t01:tt, $t02:tt, $t03:tt, $t04:tt,
         $t05:tt, $t06:tt, $t07:tt, $t08:tt,
         $t09:tt, $t10:tt, $t11:tt, $t12:tt,
         $t13:tt, $t14:tt
         $(,)?
-    >) => { $name<$t01, $t02, $t03, $t04, $t05, $t06, $t07, $t08, $t09, $t10, $t11, $t12, $t13, $t14, Infallible, Infallible, > };
+    >) => { $name<$t01, $t02, $t03, $t04, $t05, $t06, $t07, $t08, $t09, $t10, $t11, $t12, $t13, $t14, ::core::convert::Infallible, ::core::convert::Infallible, > };
     ($name:ident <
         $t01:tt, $t02:tt, $t03:tt, $t04:tt,
         $t05:tt, $t06:tt, $t07:tt, $t08:tt,
         $t09:tt, $t10:tt, $t11:tt, $t12:tt,
         $t13:tt, $t14:tt, $t15:tt
         $(,)?
-    >) => { $name<$t01, $t02, $t03, $t04, $t05, $t06, $t07, $t08, $t09, $t10, $t11, $t12, $t13, $t14, $t15, Infallible, > };
+    >) => { $name<$t01, $t02, $t03, $t04, $t05, $t06, $t07, $t08, $t09, $t10, $t11, $t12, $t13, $t14, $t15, ::core::convert::Infallible, > };
     ($name:ident <
         $t01:tt, $t02:tt, $t03:tt, $t04:tt,
         $t05:tt, $t06:tt, $t07:tt, $t08:tt,

@@ -11,7 +11,6 @@ use ecs_compositor_core::{
     message_header,
     new::{self, object},
 };
-use futures::FutureExt;
 use std::{
     any::type_name,
     collections::BTreeMap,
@@ -68,7 +67,7 @@ pub(crate) struct CallbackState {
 }
 
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Clone, Copy)]
-pub(crate) struct ClientId {
+pub struct ClientId {
     id: usize,
 }
 
@@ -197,7 +196,7 @@ impl RecvCallback for Dispatch {
 
 pub struct DispatchClient {
     callback: &'static Mutex<dyn ClientCallback>,
-    pub(crate) queue: &'static Queue<16, RecvHandle<'static>>,
+    pub(crate) queue: &'static Queue<4, RecvHandle<'static>>,
     pub(crate) waker: Waker,
 }
 
@@ -214,25 +213,56 @@ impl Debug for DispatchClient {
     }
 }
 
+#[derive(Debug)]
 pub struct Listener<'a, C: RegisterListeners<'a>> {
     client: &'a Client,
     data: ListenerData<C>,
     _marker: PhantomPinned,
 }
 
+#[derive(Debug)]
 struct ListenerData<C> {
     id: Option<ClientId>,
     callback: Mutex<C>,
     decode: C,
-    queue: Queue<16, RecvHandle<'static>>,
+    queue: Queue<4, RecvHandle<'static>>,
+}
+
+struct PollReady<F, Fut> {
+    f: F,
+    fut: Option<Fut>,
+}
+
+#[doc(hidden)]
+pub trait PollWithClientId {
+    fn poll_with_client(self: Pin<&mut Self>, id: ClientId, cx: &mut Context<'_>) -> Poll<io::Result<bool>>;
+}
+
+impl<F, Fut> PollWithClientId for PollReady<F, Fut>
+where
+    F: Fn(ClientId) -> Fut,
+    Fut: Future<Output = io::Result<bool>>,
+{
+    fn poll_with_client(self: Pin<&mut Self>, id: ClientId, cx: &mut Context<'_>) -> Poll<io::Result<bool>> {
+        let s = unsafe { self.get_unchecked_mut() };
+
+        let fut = match &mut s.fut {
+            None => s.fut.insert((s.f)(id)),
+            Some(fut) => fut,
+        };
+        // // Inherit `Pin` from above
+        let fut = unsafe { Pin::new_unchecked(fut) };
+        let res = ready!(fut.poll(cx));
+        Poll::Ready(res)
+    }
 }
 
 impl<'a, C: RegisterListeners<'a>> Listener<'a, C> {
-    pub fn new(client: &'a Client, listener: C) -> Self
+    pub fn new(client: &'a Client, listener: C) -> Listener<'a, C>
     where
         C: Clone,
     {
-        Self {
+        Listener {
             client,
             data: ListenerData {
                 id: None,
@@ -259,6 +289,7 @@ impl<'a, C: RegisterListeners<'a>> Drop for Listener<'a, C> {
             listener.guard.dispatch[id.id] = None;
 
             for object(_, obj) in listener.data.decode.cleanup_registration_obj_list() {
+                trace!(?obj, "deregistering client for object");
                 let vec = &mut listener.guard.obj.get_mut(&obj).expect("this needs to exist");
                 if let Some(idx) = vec.iter().position(|v| v == &id) {
                     let removed_id = vec.swap_remove(idx);
@@ -298,7 +329,7 @@ impl<'a, C: ClientCallback> ListenerLock<'a, C> {
                 callback: mem::transmute::<&Mutex<dyn ClientCallback + 'a>, &Mutex<dyn ClientCallback + 'static>>(
                     &s.callback,
                 ),
-                queue: mem::transmute::<&Queue<16, RecvHandle<'static>>, &'static Queue<16, RecvHandle<'static>>>(
+                queue: mem::transmute::<&Queue<4, RecvHandle<'static>>, &'static Queue<4, RecvHandle<'static>>>(
                     &s.queue,
                 ),
                 waker: cx.waker().clone(),
@@ -308,21 +339,36 @@ impl<'a, C: ClientCallback> ListenerLock<'a, C> {
     }
 }
 
-impl<'a, C: RegisterListeners<'a, Error: From<new::Error>> + Clone> Listener<'a, C> {
+impl<'a, C> Listener<'a, C>
+where
+    C: RegisterListeners<'a, Error: From<new::Error>> + Clone,
+{
     pub fn recv<'outer>(
         self: Pin<&'outer mut Self>,
     ) -> impl Future<Output = io::Result<Option<Messages<'outer, 'a, C>>>> {
-        ListenerRecv(Some(self))
+        let client = &self.client.0;
+        ListenerRecv(
+            Some(self),
+            PollReady { f: |id| client.do_recv(id), fut: None },
+        )
     }
 }
 
-struct ListenerRecv<'outer, 'a, C: RegisterListeners<'a>>(Option<Pin<&'outer mut Listener<'a, C>>>);
+struct ListenerRecv<'outer, 'a, C: RegisterListeners<'a>, Fut: PollWithClientId>(
+    Option<Pin<&'outer mut Listener<'a, C>>>,
+    Fut,
+);
 
-impl<'outer, 'a, C: RegisterListeners<'a, Error: From<new::Error>> + Clone> Future for ListenerRecv<'outer, 'a, C> {
+impl<'outer, 'a, C, Fut> Future for ListenerRecv<'outer, 'a, C, Fut>
+where
+    C: RegisterListeners<'a, Error: From<new::Error>> + Clone,
+    Fut: PollWithClientId,
+{
     type Output = io::Result<Option<Messages<'outer, 'a, C>>>;
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let s = unsafe { &mut self.get_unchecked_mut().0 };
+        let Self(s, fut) = unsafe { self.get_unchecked_mut() };
         let Some(listener) = s else { panic!("can only poll this future once") };
+        let mut fut = unsafe { Pin::new_unchecked(fut) };
 
         let id = match listener.data.id {
             None => {
@@ -363,7 +409,7 @@ impl<'outer, 'a, C: RegisterListeners<'a, Error: From<new::Error>> + Clone> Futu
             match listener.data.queue.pop() {
                 Some(handle) => break handle,
                 None => {
-                    if ready!(listener.client.0.do_recv(id).poll_unpin(cx))? {
+                    if ready!(fut.as_mut().poll_with_client(id, cx))? {
                         return Poll::Ready(Ok(None));
                     }
                 }
@@ -381,11 +427,15 @@ pub struct Messages<'outer, 'a, C: RegisterListeners<'a>> {
     listener: &'outer mut Listener<'a, C>,
     handle: CursorOwned<'a>,
 }
-impl<'outer, 'a, C: RegisterListeners<'a, Output: Debug, Error: From<new::Error> + Debug>> Iterator
-    for Messages<'outer, 'a, C>
-{
+
+impl<'outer, 'a, C: RegisterListeners<'a> + Debug> Debug for Messages<'outer, 'a, C> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Messages").field("handle", &self.handle).finish()
+    }
+}
+impl<'outer, 'a, C: RegisterListeners<'a, Error: From<new::Error> + Debug>> Iterator for Messages<'outer, 'a, C> {
     type Item = Result<(new::message_header, C::Output), C::Error>;
-    #[instrument(level = "trace", name = "Messages::next()", skip_all, ret)]
+    #[instrument(level = "trace", name = "Messages::next()", skip_all)]
     fn next(&mut self) -> Option<Self::Item> {
         if self.handle.is_empty() {
             return None;
@@ -410,7 +460,7 @@ impl<'outer, 'a, C: RegisterListeners<'a, Output: Debug, Error: From<new::Error>
             trace!(?hdr, "hdr");
 
             let val = listener.data.decode.parse(hdr, handle)?;
-            trace!(?val, "val");
+            // trace!(?val, "val");
 
             Ok((hdr, val))
         })();

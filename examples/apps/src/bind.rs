@@ -125,8 +125,8 @@ impl Value<'_> for str_with_nul<'_> {
                 (padding, data)
             };
 
-            data.start().copy_from_nonoverlapping(str.as_ptr(), str.len());
-            padding.start().write_bytes(0, padding.len());
+            data.ptr().copy_from_nonoverlapping(str.as_ptr(), str.len());
+            padding.ptr().write_bytes(0, padding.len());
             Ok(())
         }
     }

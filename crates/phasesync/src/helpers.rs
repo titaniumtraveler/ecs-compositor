@@ -28,6 +28,13 @@ pub const fn bitmask_range(lower: u8, upper: u8) -> u64 {
     }
 }
 
+#[test]
+fn test_bitmask_range() {
+    assert_eq!(bitmask_range(0, 0), 0b0000001);
+    assert_eq!(bitmask_range(5, 5), 0b0100000);
+    assert_eq!(bitmask_range(0, 3), 0b0001111);
+}
+
 /// Get the index of the first 1 bit in `val`.
 /// Returns [`None`] when the value is 0.
 ///
@@ -39,7 +46,12 @@ pub const fn lowest_one(val: u64) -> Option<u8> {
         return None;
     };
 
-    Some((u64::BITS - 1 - val.leading_zeros()) as u8)
+    Some((val.trailing_zeros()) as u8)
+}
+
+#[test]
+fn test_lowest_one() {
+    assert_eq!(lowest_one(0b101), Some(0));
 }
 
 /// Loop until `cond(val)` is false, or `val` is successfully updated to `f(val)`.
